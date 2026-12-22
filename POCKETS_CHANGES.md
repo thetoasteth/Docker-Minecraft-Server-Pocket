@@ -32,6 +32,8 @@
 - Show selected version on Create New World heading and add interactive playit.gg tunnel pause/resume badge
 - Display detected Minecraft version instead of latest on the Create New World heading
 - Pause server with clear Select-a-World prompt when switching to an older version than the active world, add version selector to Create New World, and preserve startup crash errors across restarts
+- Detect newer level.dat worlds at mc startup to auto-pause safely, mark paused mc healthy, and match playit UID 1000 for /data read access
 - Refresh the dashboard with a pixel-art landscape, compact connection controls and a responsive two-column layout
 - Restore the compact dashboard styling and keep the two-column layout and empty-server campfire
 - Add Pockets Edition feature summary to POCKETS_README.md and keep it updated via AGENTS.md
+- Make Pockets Edition documentation the main README.md with upstream reference
