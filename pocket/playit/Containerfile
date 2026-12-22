@@ -1,0 +1,14 @@
+FROM ghcr.io/playit-cloud/playit-agent:latest
+
+RUN apk add --no-cache socat \
+    && (getent group playit >/dev/null 2>&1 || addgroup -S playit) \
+    && (id -u playit >/dev/null 2>&1 || adduser -S -G playit -h /playit playit) \
+    && mkdir -p /playit /etc/playit \
+    && chown -R playit:playit /playit /etc/playit
+
+COPY --chown=playit:playit pocket-entrypoint.sh /playit/pocket-entrypoint.sh
+RUN chmod +x /playit/pocket-entrypoint.sh
+
+USER playit
+
+ENTRYPOINT ["/playit/pocket-entrypoint.sh"]

@@ -1,0 +1,37 @@
+# Changes
+
+- Pocketize existing project
+- Adapt Docker Minecraft Server compose stack and web status entrypoint for Pockets v1alpha2
+- Add optional playit.gg Compose tunnel service for external Minecraft access
+- Add Pockets Edition branding, first-run setup UI, and interactive playit.gg dashboard panel
+- Move external access playit.gg section below server settings on the dashboard
+- Merge OPS and WHITELIST runtime variables into existing Minecraft config files on restart
+- Add web dashboard ZIP world importer and expose LEVEL and WORLD runtime variables
+- Add dashboard Minecraft Version & World Switcher with live RCON restart and multi-version VERSION presets
+- Fix dashboard inline script escaping and make Minecraft Version directly editable with preset chips
+- Align switcher form controls cleanly and hide version chips unless multiple presets are configured
+- Keep version and level configuration in Pockets Runtime variables while keeping dashboard world ZIP import
+- Expand dashboard to full-width responsive multi-column layout
+- Add Players card with live Minecraft skin avatars and names
+- Fix playit agent crash-loop by using writable socket and cert paths for the non-root user
+- Require a dashboard password for world changes while keeping server status public
+- Use only the first VERSION value so leftover comma-separated presets no longer crash the server
+- Add dashboard version picker for comma-separated VERSION lists with password-protected RCON restart
+- Flash and focus the dashboard password field when a locked version button is clicked
+- Show live server startup progress (download, start, world loading) on the dashboard
+- Reset a saved Minecraft version choice when it is removed from VERSION
+- Support pairing versions with separate world folders (version:world) in the dashboard switcher
+- Automatically clear the switching banner and refresh version status once a restart finishes
+- Automatically give each extra version in VERSION its own world folder
+- Group local and playit.gg addresses with their copy buttons and move live stats into the header
+- Add dashboard New World creation (type and seed) and one-click world switching with RCON restart
+- Detect Minecraft world versions from level.dat with badges, downgrade warnings, and matching version switches
+- Highlight the staged version chip clearly and show the target version on the Switch & Restart button
+- Keep VERSION chips strictly for Minecraft versions without auto-creating paired world folders
+- Remove legacy version:world parsing shims from entrypoint, dashboard, and tests
+- Show selected version on Create New World heading and add interactive playit.gg tunnel pause/resume badge
+- Display detected Minecraft version instead of latest on the Create New World heading
+- Pause server with clear Select-a-World prompt when switching to an older version than the active world, add version selector to Create New World, and preserve startup crash errors across restarts
+- Refresh the dashboard with a pixel-art landscape, compact connection controls and a responsive two-column layout
+- Restore the compact dashboard styling and keep the two-column layout and empty-server campfire
+- Add Pockets Edition feature summary to POCKETS_README.md and keep it updated via AGENTS.md

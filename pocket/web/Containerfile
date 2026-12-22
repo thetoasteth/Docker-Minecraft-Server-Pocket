@@ -1,0 +1,15 @@
+FROM docker.io/library/node:24-alpine
+
+WORKDIR /app
+
+COPY --chown=node:node mc-protocol.js worlds.js avatars.js rcon.js server.js ./
+COPY --chown=node:node brand ./brand
+
+USER node
+
+ENV HOST=0.0.0.0 \
+    PORT=8080
+
+EXPOSE 8080
+
+CMD ["node", "server.js"]

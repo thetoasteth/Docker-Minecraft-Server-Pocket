@@ -1,0 +1,71 @@
+apiVersion: pockets.dev/v1alpha2
+kind: Pocket
+metadata:
+  id: "docker-minecraft-server"
+  name: "Docker Minecraft Server"
+  version: "0.1.0"
+  description: Self-hosted Minecraft Java Edition server with live status dashboard.
+compatibility:
+  architectures: [arm64, amd64]
+  runtimePreference: docker
+runtimeVariables:
+  - name: EULA
+    kind: plain
+    purpose: Set to TRUE to accept the Minecraft End User License Agreement and start the server (dashboard shows setup instructions until set).
+  - name: TYPE
+    kind: plain
+    purpose: Server flavor (for example VANILLA, PAPER, FABRIC, FORGE, NEOFORGE, or PURPUR; defaults to VANILLA).
+  - name: VERSION
+    kind: plain
+    purpose: Minecraft Java version or comma-separated list for dashboard switching (for example latest,1.21.5).
+  - name: MEMORY
+    kind: plain
+    purpose: JVM heap allocation (for example 2G; keep at least 1 GiB below the 4g container mem_limit).
+  - name: MOTD
+    kind: plain
+    purpose: Message of the Day displayed in the Minecraft multiplayer server list.
+  - name: DIFFICULTY
+    kind: plain
+    purpose: World difficulty (peaceful, easy, normal, or hard; defaults to normal).
+  - name: MODE
+    kind: plain
+    purpose: Default game mode (survival, creative, adventure, or spectator; defaults to survival).
+  - name: MAX_PLAYERS
+    kind: plain
+    purpose: Maximum concurrent players allowed on the server (defaults to 20).
+  - name: LEVEL
+    kind: plain
+    purpose: Default world folder name inside /data (defaults to world; you can also create and switch worlds from the dashboard).
+  - name: WORLD
+    kind: plain
+    purpose: Optional direct URL to a Minecraft Java world .zip archive to auto-import when the active LEVEL folder does not exist yet.
+  - name: OPS
+    kind: plain
+    purpose: Optional comma-separated Minecraft usernames granted server operator permissions.
+  - name: WHITELIST
+    kind: plain
+    purpose: Optional comma-separated Minecraft usernames allowed to join (enables whitelist when set).
+  - name: RCON_PASSWORD
+    kind: secret
+    autoGenerate: true
+    purpose: Internal RCON password for Minecraft server administration.
+  - name: DASHBOARD_PASSWORD
+    kind: secret
+    autoGenerate: true
+    purpose: Password required to make changes (create, switch, import, or delete worlds and switch versions) from the web dashboard; status stays public. Replace with your own easy-to-share value if you like.
+  - name: PLAYIT_SECRET_KEY
+    kind: secret
+    purpose: Optional playit.gg agent secret key to expose Minecraft externally without router port forwarding (point tunnel at 127.0.0.1:25565).
+  - name: PLAYIT_ADDRESS
+    kind: plain
+    purpose: Optional public playit.gg address (for example example.joinmc.link) shown on the dashboard for sharing with friends.
+compose:
+  file: docker-compose.yml
+  entrypoint:
+    service: "web"
+    port: 8080
+    healthcheck: /health
+  volumeBindings:
+    data:
+      type: managed
+      backupPolicy: auto

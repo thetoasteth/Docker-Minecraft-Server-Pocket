@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 156 28" width="156" height="28" fill="none">
+  <rect x="1" y="2" width="24" height="24" rx="6" fill="#181818" stroke="#FFFFFF" stroke-opacity="0.14"/>
+  <g transform="translate(6 7) scale(0.028)">
+    <path d="M0 0 H500 V228 H92 V500 H0 V136 H408 V92 H0 Z" fill="#ECECEC"/>
+    <rect x="136" y="272" width="364" height="92" fill="#6BCB8B"/>
+    <rect x="136" y="408" width="364" height="92" fill="#7A7A76"/>
+  </g>
+  <text x="33" y="19" font-size="14"><tspan fill="#ECECEC" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-weight="600" letter-spacing="-0.02em">Pockets</tspan><tspan dx="5" fill="#6BCB8B" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, system-ui, sans-serif" font-weight="500">Edition</tspan></text>
+</svg>

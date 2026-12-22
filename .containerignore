@@ -1,0 +1,14 @@
+# Keep the Pocket snapshot and container build contexts minimal.
+.git
+.env
+.env.*
+credentials.json
+*.pem
+*.key
+*.p12
+*.pfx
+data
+node_modules
+test
+venv
+__pycache__

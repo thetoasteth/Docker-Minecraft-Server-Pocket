@@ -1,0 +1,226 @@
+services:
+  mc:
+    image: itzg/minecraft-server:latest
+    mem_limit: 4g
+    stop_grace_period: 30s
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        # VERSION may be a single version or a comma-separated list (e.g. latest,1.21.5).
+        # Dashboard world selection (/data/.pockets-selected-level) overrides LEVEL
+        # until LEVEL changes in Pockets Runtime variables.
+        # If /data/.pockets-no-world exists (e.g. switched to an older version than the
+        # active world), stay cleanly paused until a compatible world is picked or created.
+        trap 'exit 0' TERM INT
+
+        resolve_config() {
+          ENV_LEVEL="$${LEVEL:-world}"
+          if [ -f /data/.pockets-env-level ]; then
+            PREV_ENV_LEVEL="$$(tr -d '\r\n' < /data/.pockets-env-level)"
+            if [ -n "$$PREV_ENV_LEVEL" ] && [ "$$PREV_ENV_LEVEL" != "$$ENV_LEVEL" ]; then
+              rm -f /data/.pockets-selected-level /data/.pockets-new-world /data/.pockets-no-world 2>/dev/null || true
+            fi
+          fi
+          printf '%s\n' "$$ENV_LEVEL" > /data/.pockets-env-level 2>/dev/null || true
+
+          VERSION_LIST="$$(printf '%s' "$${VERSION:-LATEST}" | tr -d '[:space:]')"
+          FIRST_ENTRY=""
+          SELECTED=""
+          WANT=""
+          if [ -f /data/.pockets-selected-version ]; then
+            WANT="$$(tr -d '[:space:]' < /data/.pockets-selected-version)"
+          fi
+          OLD_IFS="$$IFS"; IFS=,
+          for v in $$VERSION_LIST; do
+            if [ -z "$$v" ]; then continue; fi
+            if [ -z "$$FIRST_ENTRY" ]; then FIRST_ENTRY="$$v"; fi
+            if [ -n "$$WANT" ] && [ "$$v" = "$$WANT" ]; then SELECTED="$$v"; fi
+          done
+          IFS="$$OLD_IFS"
+          if [ -z "$$SELECTED" ]; then
+            SELECTED="$$FIRST_ENTRY"
+            # Forget a saved choice that is no longer listed, so re-adding it later doesn't silently switch back.
+            if [ -f /data/.pockets-selected-version ]; then
+              printf '%s\n' "$${SELECTED:-LATEST}" > /data/.pockets-selected-version 2>/dev/null || true
+            fi
+          fi
+          EFFECTIVE_VERSION="$${SELECTED:-LATEST}"
+          SEL_LEVEL=""
+          if [ -f /data/.pockets-selected-level ]; then
+            DASH_LEVEL="$$(tr -d '[:space:]' < /data/.pockets-selected-level)"
+            case "$$DASH_LEVEL" in
+              ""|-*|*[!A-Za-z0-9_-]*) ;;
+              *) SEL_LEVEL="$$DASH_LEVEL" ;;
+            esac
+          fi
+          EFFECTIVE_LEVEL="$${SEL_LEVEL:-$$ENV_LEVEL}"
+          printf '%s' "$$EFFECTIVE_VERSION" > /data/.pockets-running-version 2>/dev/null || true
+        }
+
+        resolve_config
+
+        case "$${EULA:-}" in
+          [Tt][Rr][Uu][Ee])
+            LOGGED_STANDBY=0
+            while [ -f /data/.pockets-no-world ]; do
+              resolve_config
+              printf '%s' "" > /data/.pockets-running-level 2>/dev/null || true
+              if [ "$$LOGGED_STANDBY" -eq 0 ]; then
+                echo "[pockets] Minecraft server paused (no world selected for VERSION=$$EFFECTIVE_VERSION). Select or create a compatible world in the dashboard."
+                LOGGED_STANDBY=1
+              fi
+              sleep 2 & wait "$$!" || true
+            done
+            resolve_config
+            export VERSION="$$EFFECTIVE_VERSION"
+            export LEVEL="$$EFFECTIVE_LEVEL"
+            printf '%s' "$$EFFECTIVE_VERSION" > /data/.pockets-running-version 2>/dev/null || true
+            printf '%s' "$$EFFECTIVE_LEVEL" > /data/.pockets-running-level 2>/dev/null || true
+            echo "[pockets] Using Minecraft VERSION=$$VERSION LEVEL=$$EFFECTIVE_LEVEL (available: $$VERSION_LIST)"
+            # Mirror startup output into /data so the dashboard can show progress and keep last crash error across restarts.
+            LOG=/data/.pockets-startup.log
+            PREV_LOG=/data/.pockets-prev-startup.log
+            if [ -s "$$LOG" ]; then
+              if grep -q 'Done (' "$$LOG" 2>/dev/null; then
+                rm -f "$$PREV_LOG" 2>/dev/null || true
+              else
+                tail -n 40 "$$LOG" > "$$PREV_LOG" 2>/dev/null || true
+              fi
+            fi
+            FIFO=/tmp/pockets-startup.fifo
+            if : > "$$LOG" 2>/dev/null && rm -f "$$FIFO" && mkfifo "$$FIFO"; then
+              tee -a "$$LOG" < "$$FIFO" &
+              exec > "$$FIFO" 2>&1
+              echo "[pockets] Using Minecraft VERSION=$$VERSION LEVEL=$$EFFECTIVE_LEVEL (available: $$VERSION_LIST)"
+            fi
+            if [ -f /data/.pockets-new-world ]; then
+              NEW_W_NAME=""
+              NEW_W_TYPE=""
+              NEW_W_SEED=""
+              {
+                IFS= read -r NEW_W_NAME || true
+                IFS= read -r NEW_W_TYPE || true
+                IFS= read -r NEW_W_SEED || true
+              } < /data/.pockets-new-world
+              if [ "$$NEW_W_NAME" = "$$EFFECTIVE_LEVEL" ] && [ ! -f "/data/$$EFFECTIVE_LEVEL/level.dat" ]; then
+                unset WORLD
+                case "$$NEW_W_TYPE" in
+                  DEFAULT|FLAT|LARGEBIOMES|AMPLIFIED) export LEVEL_TYPE="$$NEW_W_TYPE" ;;
+                  *) export LEVEL_TYPE="DEFAULT" ;;
+                esac
+                if [ -n "$$NEW_W_SEED" ]; then
+                  export SEED="$$NEW_W_SEED"
+                else
+                  unset SEED
+                  if [ -f /data/server.properties ]; then
+                    sed '/^level-seed=/d' /data/server.properties > /data/.pockets-sp.tmp 2>/dev/null && mv /data/.pockets-sp.tmp /data/server.properties 2>/dev/null || rm -f /data/.pockets-sp.tmp 2>/dev/null || true
+                  fi
+                fi
+                echo "[pockets] Generating new world LEVEL=$$EFFECTIVE_LEVEL TYPE=$$LEVEL_TYPE"
+              fi
+              rm -f /data/.pockets-new-world 2>/dev/null || true
+            fi
+            exec /start ;;
+        esac
+        printf '%s' "$$EFFECTIVE_LEVEL" > /data/.pockets-running-level 2>/dev/null || true
+        echo "Minecraft EULA not yet accepted. Open the Pocket dashboard for setup instructions and set EULA=TRUE in Pockets Runtime variables."
+        while :; do sleep 3600 & wait "$$!" || true; done
+    environment:
+      EULA: "${EULA:-}"
+      TYPE: "${TYPE:-VANILLA}"
+      VERSION: "${VERSION:-LATEST}"
+      MEMORY: "${MEMORY:-2G}"
+      MOTD: "${MOTD:-A Minecraft Server powered by Pockets}"
+      DIFFICULTY: "${DIFFICULTY:-normal}"
+      MODE: "${MODE:-survival}"
+      MAX_PLAYERS: "${MAX_PLAYERS:-20}"
+      LEVEL: "${LEVEL:-world}"
+      WORLD: "${WORLD:-}"
+      OPS: "${OPS:-}"
+      EXISTING_OPS_FILE: "MERGE"
+      WHITELIST: "${WHITELIST:-}"
+      EXISTING_WHITELIST_FILE: "MERGE"
+      ENABLE_RCON: "true"
+      RCON_PASSWORD: "${RCON_PASSWORD:-}"
+    volumes:
+      - data:/data
+    healthcheck:
+      test: ["CMD", "mc-health"]
+      start_period: 2m
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./pocket/web
+      dockerfile: Containerfile
+    mem_limit: 384m
+    stop_grace_period: 5s
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8080"
+      DATA_DIR: "/data"
+      MC_HOST: "mc"
+      MC_PORT: "25565"
+      MC_EULA: "${EULA:-}"
+      MC_TYPE: "${TYPE:-VANILLA}"
+      MC_VERSION: "${VERSION:-LATEST}"
+      MC_MEMORY: "${MEMORY:-2G}"
+      MC_MODE: "${MODE:-survival}"
+      MC_DIFFICULTY: "${DIFFICULTY:-normal}"
+      MC_MAX_PLAYERS: "${MAX_PLAYERS:-20}"
+      MC_LEVEL: "${LEVEL:-world}"
+      MC_OPS: "${OPS:-}"
+      MC_WHITELIST: "${WHITELIST:-}"
+      PLAYIT_SECRET_KEY: "${PLAYIT_SECRET_KEY:-}"
+      PLAYIT_ADDRESS: "${PLAYIT_ADDRESS:-}"
+      DASHBOARD_PASSWORD: "${DASHBOARD_PASSWORD:-}"
+      RCON_PASSWORD: "${RCON_PASSWORD:-}"
+      MC_RCON_PORT: "25575"
+    volumes:
+      - data:/data
+    depends_on:
+      mc:
+        condition: service_started
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:8080/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  playit:
+    build:
+      context: ./pocket/playit
+      dockerfile: Containerfile
+    mem_limit: 128m
+    stop_grace_period: 5s
+    environment:
+      EULA: "${EULA:-}"
+      SECRET_KEY: "${PLAYIT_SECRET_KEY:-}"
+      MC_HOST: "mc"
+      MC_PORT: "25565"
+      LOCAL_PORT: "25565"
+      PLAYIT_PAUSE_FILE: "/data/.pockets-playit-paused"
+    volumes:
+      - data:/data:ro
+    depends_on:
+      mc:
+        condition: service_started
+    restart: unless-stopped
+
+volumes:
+  data: {}
