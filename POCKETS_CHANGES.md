@@ -55,3 +55,4 @@
 - Keep the server settings table compact regardless of world count
 - Reflect live in-game difficulty, game mode, operator, and whitelist changes in the dashboard
 - Add unlocked dashboard controls for difficulty, game mode, whitelist, and operators
+- Prepare v1.0.0 release with MIT license for Pockets Hub

@@ -3,8 +3,8 @@ kind: Pocket
 metadata:
   id: "docker-minecraft-server"
   name: "Docker Minecraft Server"
-  version: "0.1.0"
-  description: Self-hosted Minecraft Java Edition server with live status dashboard.
+  version: "1.0.0"
+  description: Self-hosted Minecraft Java Edition server with live dashboard, world/version switching, and playit.gg sharing.
 compatibility:
   architectures: [arm64, amd64]
   runtimePreference: docker
