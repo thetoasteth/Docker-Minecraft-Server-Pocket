@@ -64,13 +64,82 @@ services:
           printf '%s' "$$EFFECTIVE_VERSION" > /data/.pockets-running-version 2>/dev/null || true
         }
 
+        detect_world_version() {
+          f="$$1"
+          [ -f "$$f" ] || return 0
+          (gzip -dc "$$f" 2>/dev/null || cat "$$f" 2>/dev/null) | od -An -v -tx1 | awk '
+            {
+              line = tolower($$0)
+              gsub(/[^0-9a-f]/, "", line)
+              hex = hex line
+            }
+            END {
+              idx = index(hex, "0a000756657273696f6e")
+              if (idx == 0) exit 0
+              sub_hex = substr(hex, idx + 20, 300)
+              nidx = index(sub_hex, "0800044e616d65")
+              if (nidx == 0) exit 0
+              len_hex = substr(sub_hex, nidx + 14, 4)
+              if (length(len_hex) < 4) exit 0
+              len = 0
+              for (i = 1; i <= 4; i++) {
+                c = index("0123456789abcdef", substr(len_hex, i, 1)) - 1
+                if (c < 0) exit 0
+                len = len * 16 + c
+              }
+              if (len <= 0 || len > 40) exit 0
+              str_hex = substr(sub_hex, nidx + 18, len * 2)
+              if (length(str_hex) < len * 2) exit 0
+              out = ""
+              for (i = 1; i <= len * 2; i += 2) {
+                hi = index("0123456789abcdef", substr(str_hex, i, 1)) - 1
+                lo = index("0123456789abcdef", substr(str_hex, i + 1, 1)) - 1
+                if (hi < 0 || lo < 0) exit 0
+                code = hi * 16 + lo
+                if (code < 32 || code > 126) exit 0
+                out = out sprintf("%c", code)
+              }
+              print out
+            }
+          '
+        }
+
+        is_world_newer() {
+          awk -v w="$$1" -v t="$$2" '
+            BEGIN {
+              if (w == "" || t == "") exit 1
+              tl = tolower(t)
+              if (tl == "latest" || tl == "snapshot") exit 1
+              if (w !~ /^[0-9]+\.[0-9]+(\.[0-9]+)?$$/ || t !~ /^[0-9]+\.[0-9]+(\.[0-9]+)?$$/) exit 1
+              nw = split(w, wa, ".")
+              nt = split(t, ta, ".")
+              for (i = 1; i <= 3; i++) {
+                wv = (i <= nw ? wa[i] + 0 : 0)
+                tv = (i <= nt ? ta[i] + 0 : 0)
+                if (wv > tv) exit 0
+                if (wv < tv) exit 1
+              }
+              exit 1
+            }
+          '
+        }
+
         resolve_config
 
         case "$${EULA:-}" in
           [Tt][Rr][Uu][Ee])
             LOGGED_STANDBY=0
-            while [ -f /data/.pockets-no-world ]; do
+            while :; do
               resolve_config
+              if [ ! -f /data/.pockets-no-world ]; then
+                WORLD_VER="$$(detect_world_version "/data/$$EFFECTIVE_LEVEL/level.dat" || true)"
+                if is_world_newer "$$WORLD_VER" "$$EFFECTIVE_VERSION"; then
+                  printf '%s\n%s\n%s\n' "$$EFFECTIVE_LEVEL" "$$WORLD_VER" "$$EFFECTIVE_VERSION" > /data/.pockets-no-world 2>/dev/null || true
+                  echo "[pockets] World \"$$EFFECTIVE_LEVEL\" ($$WORLD_VER) is newer than VERSION=$$EFFECTIVE_VERSION; pausing until a compatible world is selected."
+                else
+                  break
+                fi
+              fi
               printf '%s' "" > /data/.pockets-running-level 2>/dev/null || true
               if [ "$$LOGGED_STANDBY" -eq 0 ]; then
                 echo "[pockets] Minecraft server paused (no world selected for VERSION=$$EFFECTIVE_VERSION). Select or create a compatible world in the dashboard."
@@ -152,7 +221,9 @@ services:
     volumes:
       - data:/data
     healthcheck:
-      test: ["CMD", "mc-health"]
+      test:
+        - CMD-SHELL
+        - "[ -f /data/.pockets-no-world ] || [ \"$$(printf '%s' \"$${EULA:-}\" | tr '[:upper:]' '[:lower:]')\" != 'true' ] || mc-health"
       start_period: 2m
       interval: 10s
       timeout: 5s

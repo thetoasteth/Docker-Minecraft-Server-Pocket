@@ -1,8 +1,8 @@
 FROM ghcr.io/playit-cloud/playit-agent:latest
 
 RUN apk add --no-cache socat \
-    && (getent group playit >/dev/null 2>&1 || addgroup -S playit) \
-    && (id -u playit >/dev/null 2>&1 || adduser -S -G playit -h /playit playit) \
+    && (getent group playit >/dev/null 2>&1 || addgroup -g 1000 playit) \
+    && (id -u playit >/dev/null 2>&1 || adduser -D -u 1000 -G playit -h /playit playit) \
     && mkdir -p /playit /etc/playit \
     && chown -R playit:playit /playit /etc/playit
 
