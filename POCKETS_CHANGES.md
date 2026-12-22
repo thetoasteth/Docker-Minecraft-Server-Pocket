@@ -33,7 +33,25 @@
 - Display detected Minecraft version instead of latest on the Create New World heading
 - Pause server with clear Select-a-World prompt when switching to an older version than the active world, add version selector to Create New World, and preserve startup crash errors across restarts
 - Detect newer level.dat worlds at mc startup to auto-pause safely, mark paused mc healthy, and match playit UID 1000 for /data read access
+- Prevent accidental one-way world upgrades on version switch and add an intentional Upgrade modal with backup copy option
+- Label older worlds with an amber Upgrade button (and Start for compatible worlds while paused) and detect older worlds on uncached latest
+- Automatically switch to an exact matching world when changing versions and label worlds for another version as Use <version>
+- Cache Minecraft server JARs and manifests per version to avoid re-downloading on switch, show Reinstalling as Downloading, and clarify world buttons as Switch to world / Upgrade & Switch
+- Label localhost as This device and add an inline paste-in Home network LAN address box in Join Server
+- Fix permission denied on restored server manifests by chowning cached JARs and manifests to UID/GID 1000 before /start drops privileges
 - Refresh the dashboard with a pixel-art landscape, compact connection controls and a responsive two-column layout
 - Restore the compact dashboard styling and keep the two-column layout and empty-server campfire
 - Add Pockets Edition feature summary to POCKETS_README.md and keep it updated via AGENTS.md
 - Make Pockets Edition documentation the main README.md with upstream reference
+- Combine world and version switching with automatic matching and a restart preview
+- Redesign the dashboard with an address-first header, inline startup progress, world tiles and player session times
+- Make the LAN address easy to add from the Home Wi-Fi tab and tighten header spacing
+- Show the saved LAN address next to the public address in the header
+- Remove the mobile copy bar and give both header addresses the same neutral style
+- Prioritise joining when locked, separate world upgrades and show shareable invites
+- Show all server settings in one table without badges
+- Balance the desktop dashboard with Join Server below the world library
+- Show server status as a colored dot and text without a badge
+- Keep the server settings table compact regardless of world count
+- Reflect live in-game difficulty, game mode, operator, and whitelist changes in the dashboard
+- Add unlocked dashboard controls for difficulty, game mode, whitelist, and operators

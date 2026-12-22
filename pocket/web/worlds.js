@@ -775,6 +775,72 @@ async function deleteWorld(dataDir, rawName, activeLevel = "world") {
   return { deleted: safeName };
 }
 
+async function copyWorld(dataDir, sourceName, backupName, activeLevel = "") {
+  const safeSource = validateWorldName(sourceName);
+  const safeBackup = validateWorldName(backupName);
+
+  if (safeSource === safeBackup) {
+    throw new WorldImportError(400, "Backup name must be different from the world name.");
+  }
+  if (activeLevel && safeSource === activeLevel) {
+    throw new WorldImportError(409, `Cannot back up "${safeSource}" while it is currently running.`);
+  }
+  if (activeLevel && safeBackup === activeLevel) {
+    throw new WorldImportError(409, `Cannot overwrite the currently active world "${activeLevel}".`);
+  }
+
+  const srcDir = path.join(dataDir, safeSource);
+  const destDir = path.join(dataDir, safeBackup);
+
+  try {
+    const levelStat = await fs.promises.lstat(path.join(srcDir, "level.dat"));
+    if (!levelStat.isFile()) {
+      throw new WorldImportError(404, `World "${safeSource}" was not found.`);
+    }
+  } catch (err) {
+    if (err instanceof WorldImportError) throw err;
+    throw new WorldImportError(404, `World "${safeSource}" was not found.`);
+  }
+
+  try {
+    await fs.promises.lstat(destDir);
+    throw new WorldImportError(
+      409,
+      `A world or folder named "${safeBackup}" already exists. Choose a different backup name.`
+    );
+  } catch (err) {
+    if (err instanceof WorldImportError) throw err;
+    if (!err || err.code !== "ENOENT") throw err;
+  }
+
+  const importsRoot = path.join(dataDir, ".world-imports");
+  await fs.promises.mkdir(importsRoot, { recursive: true });
+  const stageDir = path.join(importsRoot, `backup-${Date.now()}-${crypto.randomBytes(6).toString("hex")}`);
+
+  try {
+    await fs.promises.cp(srcDir, stageDir, {
+      recursive: true,
+      errorOnExist: true,
+      verbatimSymlinks: false,
+      filter: (src) => path.basename(src) !== "session.lock",
+    });
+
+    try {
+      await fs.promises.lstat(destDir);
+      throw new WorldImportError(409, `A world or folder named "${safeBackup}" already exists.`);
+    } catch (err) {
+      if (err instanceof WorldImportError) throw err;
+      if (!err || err.code !== "ENOENT") throw err;
+    }
+
+    await fs.promises.rename(stageDir, destDir);
+    return { source: safeSource, backup: safeBackup };
+  } catch (err) {
+    await fs.promises.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    throw err;
+  }
+}
+
 async function streamRequestToTempZip(req, dataDir, maxUploadBytes = DEFAULT_MAX_UPLOAD_BYTES) {
   const importsRoot = path.join(dataDir, ".world-imports");
   await fs.promises.mkdir(importsRoot, { recursive: true });
@@ -840,5 +906,6 @@ module.exports = {
   importWorldFromZip,
   listWorlds,
   deleteWorld,
+  copyWorld,
   streamRequestToTempZip,
 };

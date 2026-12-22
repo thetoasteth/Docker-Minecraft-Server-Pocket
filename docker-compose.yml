@@ -19,6 +19,10 @@ services:
         # If /data/.pockets-no-world exists (e.g. switched to an older version than the
         # active world), stay cleanly paused until a compatible world is picked or created.
         trap 'exit 0' TERM INT
+        BOOT_PREV_VER=""
+        if [ -f /data/.pockets-running-version ]; then
+          BOOT_PREV_VER="$$(tr -d '[:space:]' < /data/.pockets-running-version)"
+        fi
 
         resolve_config() {
           ENV_LEVEL="$${LEVEL:-world}"
@@ -29,6 +33,24 @@ services:
             fi
           fi
           printf '%s\n' "$$ENV_LEVEL" > /data/.pockets-env-level 2>/dev/null || true
+
+          ENV_DIFFICULTY="$${DIFFICULTY:-normal}"
+          if [ -f /data/.pockets-env-difficulty ]; then
+            PREV_ENV_DIFF="$$(tr -d '\r\n' < /data/.pockets-env-difficulty)"
+            if [ -n "$$PREV_ENV_DIFF" ] && [ "$$PREV_ENV_DIFF" != "$$ENV_DIFFICULTY" ]; then
+              rm -f /data/.pockets-selected-difficulty 2>/dev/null || true
+            fi
+          fi
+          printf '%s\n' "$$ENV_DIFFICULTY" > /data/.pockets-env-difficulty 2>/dev/null || true
+
+          ENV_MODE="$${MODE:-survival}"
+          if [ -f /data/.pockets-env-mode ]; then
+            PREV_ENV_MODE="$$(tr -d '\r\n' < /data/.pockets-env-mode)"
+            if [ -n "$$PREV_ENV_MODE" ] && [ "$$PREV_ENV_MODE" != "$$ENV_MODE" ]; then
+              rm -f /data/.pockets-selected-mode 2>/dev/null || true
+            fi
+          fi
+          printf '%s\n' "$$ENV_MODE" > /data/.pockets-env-mode 2>/dev/null || true
 
           VERSION_LIST="$$(printf '%s' "$${VERSION:-LATEST}" | tr -d '[:space:]')"
           FIRST_ENTRY=""
@@ -61,6 +83,22 @@ services:
             esac
           fi
           EFFECTIVE_LEVEL="$${SEL_LEVEL:-$$ENV_LEVEL}"
+          SEL_DIFFICULTY=""
+          if [ -f /data/.pockets-selected-difficulty ]; then
+            DASH_DIFF="$$(tr -d '[:space:]' < /data/.pockets-selected-difficulty | tr '[:upper:]' '[:lower:]')"
+            case "$$DASH_DIFF" in
+              peaceful|easy|normal|hard) SEL_DIFFICULTY="$$DASH_DIFF" ;;
+            esac
+          fi
+          EFFECTIVE_DIFFICULTY="$${SEL_DIFFICULTY:-$$ENV_DIFFICULTY}"
+          SEL_MODE=""
+          if [ -f /data/.pockets-selected-mode ]; then
+            DASH_MODE="$$(tr -d '[:space:]' < /data/.pockets-selected-mode | tr '[:upper:]' '[:lower:]')"
+            case "$$DASH_MODE" in
+              survival|creative|adventure|spectator) SEL_MODE="$$DASH_MODE" ;;
+            esac
+          fi
+          EFFECTIVE_MODE="$${SEL_MODE:-$$ENV_MODE}"
           printf '%s' "$$EFFECTIVE_VERSION" > /data/.pockets-running-version 2>/dev/null || true
         }
 
@@ -150,6 +188,8 @@ services:
             resolve_config
             export VERSION="$$EFFECTIVE_VERSION"
             export LEVEL="$$EFFECTIVE_LEVEL"
+            export DIFFICULTY="$$EFFECTIVE_DIFFICULTY"
+            export MODE="$$EFFECTIVE_MODE"
             printf '%s' "$$EFFECTIVE_VERSION" > /data/.pockets-running-version 2>/dev/null || true
             printf '%s' "$$EFFECTIVE_LEVEL" > /data/.pockets-running-level 2>/dev/null || true
             echo "[pockets] Using Minecraft VERSION=$$VERSION LEVEL=$$EFFECTIVE_LEVEL (available: $$VERSION_LIST)"
@@ -169,6 +209,73 @@ services:
               exec > "$$FIFO" 2>&1
               echo "[pockets] Using Minecraft VERSION=$$VERSION LEVEL=$$EFFECTIVE_LEVEL (available: $$VERSION_LIST)"
             fi
+            # Cache server JARs and manifests per TYPE+VERSION so switching back never re-downloads them.
+            JAR_CACHE_ROOT=/data/.pockets-jar-cache
+            CACHE_TYPE="$$(printf '%s' "$${TYPE:-VANILLA}" | tr -cd 'A-Za-z0-9._-')"
+            CACHE_VER="$$(printf '%s' "$$EFFECTIVE_VERSION" | tr -cd 'A-Za-z0-9._-')"
+            CACHE_KEY="$${CACHE_TYPE:-VANILLA}-$${CACHE_VER:-LATEST}"
+            PREV_CACHE_KEY=""
+            if [ -f "$$JAR_CACHE_ROOT/.active-key" ]; then
+              PREV_CACHE_KEY="$$(tr -d '[:space:]' < "$$JAR_CACHE_ROOT/.active-key")"
+            elif [ -n "$$BOOT_PREV_VER" ]; then
+              PREV_VER_CLEAN="$$(printf '%s' "$$BOOT_PREV_VER" | tr -cd 'A-Za-z0-9._-')"
+              if [ -n "$$PREV_VER_CLEAN" ]; then
+                PREV_CACHE_KEY="$${CACHE_TYPE:-VANILLA}-$$PREV_VER_CLEAN"
+              fi
+            fi
+            if [ -n "$$PREV_CACHE_KEY" ] && [ "$$PREV_CACHE_KEY" != "$$CACHE_KEY" ]; then
+              HAS_CUR_JAR=0
+              for f in /data/*.jar; do [ -f "$$f" ] && HAS_CUR_JAR=1 && break; done
+              HAS_CUR_MAN=0
+              for f in /data/.*manifest*.json; do [ -f "$$f" ] && HAS_CUR_MAN=1 && break; done
+              if [ "$$HAS_CUR_JAR" -eq 1 ] && [ "$$HAS_CUR_MAN" -eq 1 ]; then
+                SAVE_DIR="$$JAR_CACHE_ROOT/$$PREV_CACHE_KEY"
+                rm -rf "$$SAVE_DIR" 2>/dev/null || true
+                if mkdir -p "$$SAVE_DIR" 2>/dev/null; then
+                  for f in /data/*.jar; do
+                    [ -f "$$f" ] || continue
+                    base="$${f##*/}"
+                    ln -f "$$f" "$$SAVE_DIR/$$base" 2>/dev/null || cp -f "$$f" "$$SAVE_DIR/$$base" 2>/dev/null || true
+                  done
+                  for f in /data/.*manifest*.json; do
+                    [ -f "$$f" ] || continue
+                    base="$${f##*/}"
+                    cp -f "$$f" "$$SAVE_DIR/$$base" 2>/dev/null || true
+                  done
+                  echo "[pockets] Cached server files for $$PREV_CACHE_KEY"
+                fi
+              fi
+              RESTORE_DIR="$$JAR_CACHE_ROOT/$$CACHE_KEY"
+              HAS_CACHED_JAR=0
+              for f in "$$RESTORE_DIR"/*.jar; do [ -f "$$f" ] && HAS_CACHED_JAR=1 && break; done
+              HAS_CACHED_MAN=0
+              for f in "$$RESTORE_DIR"/.*manifest*.json; do [ -f "$$f" ] && HAS_CACHED_MAN=1 && break; done
+              if [ "$$HAS_CACHED_JAR" -eq 1 ] && [ "$$HAS_CACHED_MAN" -eq 1 ]; then
+                for f in /data/*.jar /data/.*manifest*.json; do
+                  [ -f "$$f" ] && rm -f "$$f" 2>/dev/null || true
+                done
+                for f in "$$RESTORE_DIR"/*.jar; do
+                  [ -f "$$f" ] || continue
+                  base="$${f##*/}"
+                  ln -f "$$f" "/data/$$base" 2>/dev/null || cp -f "$$f" "/data/$$base" 2>/dev/null || true
+                done
+                for f in "$$RESTORE_DIR"/.*manifest*.json; do
+                  [ -f "$$f" ] || continue
+                  base="$${f##*/}"
+                  cp -f "$$f" "/data/$$base" 2>/dev/null || true
+                done
+                echo "[pockets] Restored cached server files for $$CACHE_KEY (skipping re-download)"
+              fi
+            fi
+            mkdir -p "$$JAR_CACHE_ROOT" 2>/dev/null && printf '%s\n' "$$CACHE_KEY" > "$$JAR_CACHE_ROOT/.active-key" 2>/dev/null || true
+            # Entrypoint runs as root before /start drops to UID:GID (default 1000:1000);
+            # ensure restored manifests, JARs, and .pockets-* files are owned by the server UID so mc-image-helper and web can write them.
+            DATA_OWNER="$$(stat -c '%u:%g' /data 2>/dev/null || echo 1000:1000)"
+            case "$$DATA_OWNER" in
+              0:*|"") DATA_OWNER="1000:1000" ;;
+            esac
+            chown -R "$$DATA_OWNER" "$$JAR_CACHE_ROOT" 2>/dev/null || true
+            chown "$$DATA_OWNER" /data/*.jar /data/.*manifest*.json /data/.pockets-* /data/server.properties 2>/dev/null || true
             if [ -f /data/.pockets-new-world ]; then
               NEW_W_NAME=""
               NEW_W_TYPE=""

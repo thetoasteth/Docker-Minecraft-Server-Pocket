@@ -16,10 +16,11 @@ A self-hosted Minecraft Java Edition server built on [`itzg/docker-minecraft-ser
 
 On top of the upstream [`itzg/docker-minecraft-server`](https://github.com/itzg/docker-minecraft-server) image, this Pocket adds:
 
-- **Built-in web dashboard:** View live server status, MOTD, and online players (with skin avatars) on the same port Minecraft clients connect to.
-- **Browser world management:** Create new worlds (with type and seed), import `.zip` worlds, and switch or delete worlds without touching files—with `level.dat` version detection to guard against accidental downgrades.
-- **Multi-version switching:** Configure a comma-separated `VERSION` list (for example `latest,1.21.5`) and switch versions from the dashboard with a graceful restart.
-- **Easy LAN & external access:** Copy your local LAN address straight from the dashboard on the same port as the UI, or enable the built-in `playit.gg` tunnel to let friends outside your network join without router port forwarding (with a pause/resume toggle right on the dashboard).
+- **Dashboard** shows live server status, join addresses, startup progress, and server settings (reflecting in-game changes and letting unlocked admins change difficulty, default game mode, whitelist, and operators live without restarting). The locked view puts joining and online players first. Unlocking brings world and version controls to the top.
+- **Who's online:** Players with skin avatars, operator badges, and how long they've been on. When the server is empty, it shows who was last seen and when (remembered across restarts).
+- **Worlds & Versions** lets you switch worlds and Minecraft versions together. Auto matches saves to configured versions. Compatible worlds appear under **Ready to play**, with upgrades in a separate, collapsed section.
+- **World management** includes creating seeded worlds, importing Java Edition ZIP files (drag one onto **Saved worlds**), deleting inactive saves, and reviewing one-way upgrades with a backup enabled by default.
+- **Easy LAN & external access:** Copy your same-device address or save your Pockets LAN address straight in the dashboard (no restart needed) for Wi-Fi play, or enable the built-in `playit.gg` tunnel to let friends outside your network join without router port forwarding (with a pause/resume toggle right on the dashboard).
 - **Ready-to-share defaults:** Guided first-run EULA setup, public status with password-protected controls (`DASHBOARD_PASSWORD`), `OPS`/`WHITELIST` merging on restart, and automatic pre-update snapshots via Pockets.
 
 ## What's included
@@ -40,18 +41,23 @@ On top of the upstream [`itzg/docker-minecraft-server`](https://github.com/itzg/
 
 ## Connecting from Minecraft Java Edition
 
-Open the Pocket dashboard to view live server status, MOTD, online players, and copyable **Local** (`<host>:<port>` for LAN/same-network play) and **`playit.gg`** (external) addresses. Paste the address into Minecraft Java Edition under **Multiplayer → Add Server**.
+Copy an address from the dashboard header or **Join Server** and paste it into Minecraft Java Edition under **Multiplayer → Add Server**.
+
+- **This device** works only on the computer running Pockets. When the server is empty and there's no shareable address, **Set up sharing** opens the connection controls.
+- **Home Wi-Fi** lets you save the LAN address from Pockets. If prompted, unlock the dashboard to return to the address field.
+- **Public** uses the configured `playit.gg` tunnel. Pausing hides public copy controls until you choose **Resume tunnel**. If you have a LAN address, you can still invite players on your home network.
 
 > Note: The companion `web` entrypoint multiplexes both HTTP (for the dashboard and Pockets healthcheck) and raw Minecraft Java Edition TCP traffic on the same port. If you view the dashboard over a Tailscale HTTPS reverse proxy, connect Minecraft game clients using your local IP or Tailscale IP with the Pocket's assigned TCP port instead of the HTTPS proxy URL.
 
-## Creating, switching, and importing worlds
+## Switching worlds and versions
 
-1. Open this Pocket's web dashboard, scroll to **Worlds & Import**, and unlock it with `DASHBOARD_PASSWORD` (found in Pockets **Runtime variables**).
-2. **Create a new world:** Under the **New World** tab, enter a world name, choose a world type (`Default`, `Superflat`, `Large Biomes`, or `Amplified`), optionally enter a seed, and click **Create & Restart**. Your existing worlds stay saved so you can switch back anytime.
-3. **Import an existing world:** Zip a Minecraft Java Edition world folder (on Windows, located in `%appdata%\.minecraft\saves\<WorldName>`), open the **Import .zip** tab, drop or choose the archive, give it a world name, and click **Import World**.
-4. **Switch worlds:** Click **Switch** next to any inactive world in the list to save the current world and restart onto it right from the dashboard (no need to edit `LEVEL` in Pockets). Each world shows its detected Minecraft version from `level.dat`, warns if a world is newer than the active server, and offers to switch to a matching version automatically if it is listed in `VERSION`.
+Open **Worlds & Versions** from the world link at the top of the dashboard. Unlock it with `DASHBOARD_PASSWORD` from Pockets **Runtime variables**.
 
-*(You can still set `LEVEL` or a `WORLD` `.zip` URL in Pockets **Runtime variables** if you prefer configuring worlds there.)*
+- **Switch worlds** — Leave **Play on** set to **Auto** and choose a saved world. Auto matches its `level.dat` version to your `VERSION` list when possible. Review the current and next world and version before confirming. A restart disconnects players.
+- **Choose a version first** — Set `VERSION` to a list such as `latest,1.21.5` to enable the picker. Selecting a version shows matching worlds first without restarting. Open **Check compatibility** for saves with unknown versions. Newer saves are listed under **Requires a newer version**.
+- **Create a world** — Open **New world** to use the version you picked, choose a world type, and optionally enter a seed. Existing worlds stay saved.
+- **Import a world** — In **Import .zip**, choose or drop a zipped Java Edition world folder and give it a name. On Windows, find saves in `%appdata%\.minecraft\saves`. Importing adds the world to **Saved worlds** without restarting.
+- **Upgrade a world** — Pick the newer version and expand **Requires upgrade**. For an active world, choose **Pause to upgrade** and wait for the save to finish. Choose **Upgrade** to review the one-way conversion. Leave the backup checked to keep a playable copy on the original version.
 
 ## Letting friends outside your network join (playit.gg)
 
@@ -69,20 +75,20 @@ Open the Pocket dashboard to view live server status, MOTD, online players, and 
 | --- | --- | --- | --- | --- |
 | `EULA` | `plain` | Setup step | *(none)* | Set to `TRUE` to accept the Minecraft EULA and start the server |
 | `TYPE` | `plain` | No | `VANILLA` | Server flavor (`VANILLA`, `PAPER`, `FABRIC`, `FORGE`, `NEOFORGE`, `PURPUR`, etc.) |
-| `VERSION` | `plain` | No | `LATEST` | Minecraft Java Edition version, or a comma-separated list to switch between on the dashboard (for example `latest,1.21.5`) |
+| `VERSION` | `plain` | No | `LATEST` | Minecraft version or comma-separated list (e.g. `latest,1.21.5`) for matching saves and previewing which worlds are ready to play or require an upgrade |
 | `MEMORY` | `plain` | No | `2G` | JVM heap size (keep at least 1 GiB below `mc`'s `4g` `mem_limit`) |
 | `MOTD` | `plain` | No | `A Minecraft Server powered by Pockets` | Message of the Day shown in the server list |
 | `DIFFICULTY` | `plain` | No | `normal` | World difficulty (`peaceful`, `easy`, `normal`, `hard`) |
 | `MODE` | `plain` | No | `survival` | Default game mode (`survival`, `creative`, `adventure`, `spectator`) |
 | `MAX_PLAYERS` | `plain` | No | `20` | Maximum concurrent players |
-| `LEVEL` | `plain` | No | `world` | Active world folder name inside `/data` (change to switch worlds) |
+| `LEVEL` | `plain` | No | `world` | Default world folder in `/data`. Dashboard selections override it until you change `LEVEL` |
 | `WORLD` | `plain` | No | *(empty)* | Optional direct URL to a world `.zip` archive to auto-import into `LEVEL` |
 | `OPS` | `plain` | No | *(empty)* | Comma-separated usernames granted operator permissions (merged on restart) |
 | `WHITELIST` | `plain` | No | *(empty)* | Comma-separated usernames allowed to join (merged on restart) |
 | `RCON_PASSWORD` | `secret` | Auto-generated | *(auto)* | Internal RCON password generated automatically by Pockets |
 | `PLAYIT_SECRET_KEY` | `secret` | No | *(empty)* | Optional playit.gg agent secret key for external access without port forwarding |
-| `PLAYIT_ADDRESS` | `plain` | No | *(empty)* | Optional public playit.gg address displayed on the dashboard |
-| `DASHBOARD_PASSWORD` | `secret` | No | *(auto-generated)* | Password required to create, switch, import, or delete worlds and switch versions from the dashboard; server status stays viewable without it |
+| `PLAYIT_ADDRESS` | `plain` | No | *(empty)* | Public playit.gg address to offer for invites while the tunnel is enabled |
+| `DASHBOARD_PASSWORD` | `secret` | No | *(auto-generated)* | Unlocks world and version controls, LAN address editing and tunnel management. Server status stays public |
 
 ## Upstream project
 
