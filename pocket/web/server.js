@@ -5,10 +5,14 @@ const fs = require("node:fs");
 const http = require("node:http");
 const net = require("node:net");
 const path = require("node:path");
+const { Readable } = require("node:stream");
+const { pipeline } = require("node:stream/promises");
 const zlib = require("node:zlib");
-const { classifyProtocolPrefix, pingMinecraftServer } = require("./mc-protocol");
+const { classifyProtocolPrefix, pingMinecraftServer, stripFormattingCodes } = require("./mc-protocol");
 const { normalizePlayerId, createSkinCache } = require("./avatars");
 const { sendRconCommand } = require("./rcon");
+const { CAMPFIRE_SVG, CAMPFIRE_CSS } = require("./campfire");
+const { zipDirectory } = require("./zip-export");
 const {
   DEFAULT_MAX_UPLOAD_BYTES,
   DEFAULT_MAX_EXTRACTED_BYTES,
@@ -40,6 +44,7 @@ const MAX_SESSION_BODY_BYTES = 4096;
 
 const BRAND_DIR = path.join(__dirname, "brand");
 const POCKETS_EDITION_DARK_SVG = fs.readFileSync(path.join(BRAND_DIR, "pockets-edition-dark.svg"), "utf8");
+const MONO_FONT = fs.readFileSync(path.join(BRAND_DIR, "jetbrains-mono.woff2"));
 const POCKETS_EDITION_LIGHT_SVG = fs.readFileSync(path.join(BRAND_DIR, "pockets-edition-light.svg"), "utf8");
 
 const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
@@ -147,6 +152,7 @@ function parseServerProperties(text) {
     mode: null,
     maxPlayers: null,
     whitelistEnabled: null,
+    motd: null,
   };
   if (typeof text !== "string") return result;
   for (const rawLine of text.split(/\r?\n/)) {
@@ -168,6 +174,10 @@ function parseServerProperties(text) {
       if (normalized) result.mode = normalized;
     } else if (key === "max-players") {
       if (/^\d+$/.test(val) && Number(val) > 0) result.maxPlayers = val;
+    } else if (key === "motd") {
+      const unescaped = val.replace(/\\(?:u([0-9a-fA-F]{4})|(.))/g, (_m, hex, ch) =>
+        hex ? String.fromCharCode(parseInt(hex, 16)) : ch === "n" ? "\n" : ch);
+      result.motd = stripFormattingCodes(unescaped).slice(0, 300);
     } else if (key === "white-list") {
       const lower = val.toLowerCase();
       if (lower === "true") result.whitelistEnabled = true;
@@ -249,10 +259,13 @@ function parseStartupLog(text) {
     .split(/\r?\n/)
     .map(cleanLogLine)
     .filter((l) => l.trim());
-  const state = { phase: "unknown", version: null, percent: null, detail: null, error: null };
+  const state = { phase: "unknown", version: null, percent: null, detail: null, error: null, failed: false };
 
   for (const line of lines) {
     let m;
+    const phaseLine = /\[pockets\] Using Minecraft|Done \([\d.,]+s\)!|Preparing (level|spawn area)|Starting (the Minecraft server|net\.minecraft|minecraft server version)|download|installing minecraft/i;
+    // An error only counts as a failed start until later output shows the server moved on.
+    if (phaseLine.test(line)) state.failed = false;
     if ((m = line.match(/\[pockets\] Using Minecraft VERSION=(\S+)/))) {
       state.phase = "preparing";
       state.version = m[1];
@@ -295,10 +308,35 @@ function parseStartupLog(text) {
 
     if (/\[ERROR\]|\bERROR\s*:|Exception in thread|Failed to (install|start|download)/.test(line) && state.phase !== "online") {
       state.error = line.replace(/^.*?\]\s*/, "").slice(0, 200);
+      state.failed = true;
     }
   }
 
   return { ...state, lines };
+}
+
+// The message of the day doubles as the server's name, unless it was never changed from a default.
+const DEFAULT_MOTD_RE = /^\s*(?:A Minecraft Server(?: powered by Pockets)?)?\s*$/i;
+function serverNameFromMotd(motd) {
+  const first = String(motd || "").split("\n").map((l) => l.trim()).find(Boolean) || "";
+  return DEFAULT_MOTD_RE.test(first) ? "" : first;
+}
+
+// Plain-language next step for common startup failures. The raw line is always shown next to it.
+function explainStartupError(error) {
+  const text = String(error || "");
+  if (!text) return null;
+  if (/OutOfMemory|heap space|Could not reserve enough space/i.test(text)) {
+    return "The server ran out of memory. Check MEMORY in Pockets Runtime variables. It must stay at least 1 GB below the 4 GB limit.";
+  }
+  if (/No space left/i.test(text)) return "The disk is full. Free up some space, then restart in Pockets.";
+  if (/UnsupportedClassVersion/i.test(text)) {
+    return "This Minecraft version needs a different Java version. Choose another version in Pockets Runtime variables.";
+  }
+  if (/Failed to (download|install)|UnknownHost/i.test(text)) {
+    return "Minecraft could not be downloaded or installed. Check the internet connection, and TYPE and VERSION in Pockets Runtime variables.";
+  }
+  return "The server could not start. Fix the problem below, then restart in Pockets.";
 }
 
 function parseCookies(req) {
@@ -437,51 +475,41 @@ function sendCompressed(req, res, statusCode, contentType, body) {
 function renderSetupSection(config) {
   if (config.eulaAccepted) return "";
 
-  const opsState = config.opsCount > 0 ? `Configured (${config.opsCount})` : "Optional";
-  const whitelistState = config.whitelistCount > 0 ? `Enabled (${config.whitelistCount})` : "Optional (recommended for playit.gg)";
-  const playitState = config.playitConfigured ? "Key set (waits for EULA)" : "Optional (local only)";
+  const opsState = config.opsCount > 0 ? `Configured (${config.opsCount})` : "Your username, for admin commands in the game";
+  const whitelistState = config.whitelistCount > 0
+    ? `Enabled (${config.whitelistCount})`
+    : "Who can join. Recommended before sharing publicly";
+  const playitState = config.playitConfigured ? "Key set. Starts after setup" : "Lets friends outside your network join";
+  const options = [
+    ["OPS", opsState, config.opsCount > 0],
+    ["WHITELIST", whitelistState, config.whitelistCount > 0],
+    ["PLAYIT_SECRET_KEY", playitState, config.playitConfigured],
+    ["TYPE", "VANILLA, PAPER, FABRIC and others", false],
+    ["VERSION", "Minecraft version, or a list to switch between", false],
+    ["MEMORY", "Defaults to 2G", false],
+    ["MOTD", "Message in the multiplayer server list", false],
+  ];
 
   return `
     <section class="card setup-card">
       <div class="card-head">
-        <div>
-          <span class="eyebrow">Initial Startup</span>
-          <h2 class="card-title">Complete setup in Pockets Runtime variables</h2>
-        </div>
-        <span class="badge warn"><span class="dot"></span>Action Required</span>
+        <h2 class="card-title">Accept the Minecraft EULA to start</h2>
       </div>
-      <div class="setup-body">
-        <div>
-          <p class="lead">
-            This Pocket is running cleanly, and the Minecraft server is paused until you accept the Minecraft EULA in Pockets.
-          </p>
-          <ol class="steps">
-            <li>Open <strong>Runtime variables</strong> for this Pocket in Pockets.</li>
-            <li>Add <code>EULA</code> = <code>TRUE</code> to accept the <a href="https://aka.ms/MinecraftEULA" target="_blank" rel="noopener noreferrer">Minecraft EULA</a>.</li>
-            <li><em>Optional:</em> Customize <code>TYPE</code> (<code>VANILLA</code>, <code>PAPER</code>, <code>FABRIC</code>), <code>VERSION</code>, <code>MEMORY</code>, <code>MOTD</code>, <code>OPS</code> (your username), and <code>WHITELIST</code>.</li>
-            <li><em>Optional:</em> Configure <code>PLAYIT_SECRET_KEY</code> below if you want friends outside your network to join.</li>
-            <li>Click <strong>Restart</strong> or <strong>Update</strong> in Pockets. First boot downloads Minecraft and generates your world (~30–90 s).</li>
-          </ol>
-        </div>
+      <ol class="steps">
+        <li>In Pockets, open <strong>Runtime variables</strong> for this Pocket.</li>
+        <li>Set <code>EULA</code> to <code>TRUE</code> to accept the <a href="https://aka.ms/MinecraftEULA" target="_blank" rel="noopener noreferrer">Minecraft EULA</a>.</li>
+        <li>Restart this Pocket. The first start downloads Minecraft and creates your world, usually in 30–90 seconds.</li>
+      </ol>
+      <p class="hint" role="status">This page updates by itself when the server starts.</p>
+      <details class="tunnel-details setup-options">
+        <summary>Optional settings you can add at the same time</summary>
         <div class="checklist">
-          <div class="check-item missing">
-            <span class="check-key"><code>EULA</code></span>
-            <span class="check-val">Not set — required</span>
-          </div>
-          <div class="check-item ${config.opsCount > 0 ? "ok" : ""}">
-            <span class="check-key"><code>OPS</code></span>
-            <span class="check-val">${escapeHtml(opsState)}</span>
-          </div>
-          <div class="check-item ${config.whitelistCount > 0 ? "ok" : ""}">
-            <span class="check-key"><code>WHITELIST</code></span>
-            <span class="check-val">${escapeHtml(whitelistState)}</span>
-          </div>
-          <div class="check-item ${config.playitConfigured ? "ok" : ""}">
-            <span class="check-key"><code>PLAYIT_SECRET_KEY</code></span>
-            <span class="check-val">${escapeHtml(playitState)}</span>
-          </div>
+          ${options.map(([key, text, set]) => `<div class="check-item${set ? " ok" : ""}">
+            <span class="check-key"><code>${key}</code></span>
+            <span class="check-val">${escapeHtml(text)}</span>
+          </div>`).join("\n          ")}
         </div>
-      </div>
+      </details>
     </section>`;
 }
 
@@ -643,11 +671,11 @@ function renderPlayitSection(config) {
     : config.whitelistCount > 0;
   const whitelistText = whitelistEnabled
     ? `Whitelist enabled (${config.whitelistCount} player${config.whitelistCount === 1 ? "" : "s"})`
-    : "Set <strong>WHITELIST</strong> before sharing publicly.";
+    : "Anyone with the public address can join.";
 
   return `
       <div id="playit-card">
-        <p class="tunnel-paused-note" role="status">Public access is paused. Resume the tunnel to let friends join through playit.gg.</p>
+        <p class="tunnel-paused-note" role="status">Public access is paused. Resume it to let friends join through playit.gg.</p>
         ${config.playitAddress ? renderAddress(config.playitAddress, true, "For players outside your home network, through playit.gg.") : `
         <div class="notice">
           Add <code>PLAYIT_ADDRESS</code> in Pockets <strong>Runtime variables</strong> to show your public join address.
@@ -659,6 +687,7 @@ function renderPlayitSection(config) {
               <path id="tunnel-whitelist-icon-path" d="${whitelistEnabled ? "m8 12 3 3 5-6" : "M12 7v6m0 2v2"}"/>
             </svg>
             <span id="tunnel-whitelist-text">${whitelistText}</span>
+            <button id="tunnel-whitelist-btn" type="button"${whitelistEnabled ? " hidden" : ""}>Turn on whitelist</button>
           </p>
           <details class="tunnel-details">
             <summary>Tunnel details</summary>
@@ -674,7 +703,9 @@ function renderPlayitSection(config) {
 function renderDashboardHtml(config, initialHost, auth = {}) {
   const passwordConfigured = Boolean(auth.passwordConfigured);
   const unlocked = passwordConfigured && Boolean(auth.unlocked);
-  const bodyClass = unlocked ? "" : "locked";
+  const bodyClass = [unlocked ? "" : "locked", config.eulaAccepted ? "" : "setup show-lock"].filter(Boolean).join(" ");
+  const maxUploadBytes = Number(auth.maxUploadBytes) || DEFAULT_MAX_UPLOAD_BYTES;
+  const maxUploadLabel = maxUploadBytes >= 1024 ** 3 ? `${Math.round((maxUploadBytes / 1024 ** 3) * 10) / 10} GB` : `${Math.round(maxUploadBytes / 1024 ** 2)} MB`;
   const defaultLevel = config.level || "world";
   const fallbackOptions = config.versionOptions || [config.version || "LATEST"];
   const versionState = auth.versionState || {
@@ -713,7 +744,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         <div id="admin-lock" class="lock-box${unlocked ? " unlocked" : ""}">
           ${lockIcon}
           <form id="admin-unlock-form" class="lock-locked" autocomplete="off">
-            <label for="admin-password" class="hint">Unlock to manage worlds, versions and sharing.</label>
+            <label for="admin-password" class="hint"><strong>Unlock to manage this server.</strong> Find the password in Pockets under <strong>Runtime variables</strong>, <code>DASHBOARD_PASSWORD</code>.</label>
             <div class="lock-controls">
               <input id="admin-password" type="password" placeholder="Dashboard password" aria-label="Dashboard password" autocomplete="current-password" required>
               <button id="admin-unlock-btn" class="primary" type="submit">Unlock</button>
@@ -726,7 +757,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           ${lockIcon}
           <div class="lock-text">
             <div class="label">Changes disabled</div>
-            <div class="hint" style="margin:0;">Set <code>DASHBOARD_PASSWORD</code> in Pockets <strong>Runtime variables</strong> and restart to enable world management.</div>
+            <div class="hint" style="margin:0;">Set <code>DASHBOARD_PASSWORD</code> in Pockets <strong>Runtime variables</strong> and restart to manage this server from here.</div>
           </div>
         </div>`;
   const currentHost = initialHost || "localhost:8080";
@@ -742,8 +773,6 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
   const safeType = escapeHtml(config.type);
   const safeVersion = escapeHtml(config.version || "LATEST");
   const safeMemory = escapeHtml(config.memory);
-  const safeMode = escapeHtml(config.mode);
-  const safeDifficulty = escapeHtml(config.difficulty);
   const safeMaxPlayers = escapeHtml(config.maxPlayers);
   const modeOptionsHtml = ["survival", "creative", "adventure", "spectator"]
     .map((m) => `<option value="${m}"${String(config.mode).toLowerCase() === m ? " selected" : ""}>${m}</option>`)
@@ -757,12 +786,9 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
   const difficultyTitleAttr = config.difficultyOverridden && config.defaultDifficulty
     ? ` title="${escapeHtml(`Changed in-game (resets to ${config.defaultDifficulty} on restart)`)}"`
     : "";
-  const opsLabel = config.opsCount > 0 ? `${config.opsCount} configured` : "None";
   const whitelistEnabled = typeof config.whitelistEnabled === "boolean"
     ? config.whitelistEnabled
     : config.whitelistCount > 0;
-  const whitelistLabel = whitelistEnabled ? `On (${config.whitelistCount})` : "Off";
-  const whitelistRisky = !whitelistEnabled && Boolean(config.playitConfigured);
   const initialAccess = unlocked && auth.access ? auth.access : null;
   const renderInitialChips = (names, kind, emptyText) => {
     if (!Array.isArray(names) || names.length === 0) {
@@ -774,19 +800,23 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
   };
 
   const initialStatus = !config.eulaAccepted || noWorld ? "warn" : "starting";
-  const initialStatusText = !config.eulaAccepted ? "Setup Needed" : noWorld ? "Select a World" : "Checking...";
+  const initialStatusText = !config.eulaAccepted ? "Setup needed" : noWorld ? "Select a world" : "Checking...";
   const initialMotd = !config.eulaAccepted
-    ? "Paused until EULA=TRUE is set in Pockets Runtime variables."
+    ? "Accept the Minecraft EULA in Pockets to start the server."
     : noWorld
       ? `Server paused on Minecraft ${selectedVersion} — select a compatible world or create a new one below to start.`
       : "Checking server status...";
+  const serverName = config.eulaAccepted ? serverNameFromMotd(config.motd) : "";
 
   const setupSectionHtml = renderSetupSection(config);
   const playitPaused = Boolean(auth.playitPaused);
   const tunnelBadge = !config.playitConfigured
-    ? '<span class="badge neutral">Local Only</span>'
+    ? '<span class="badge neutral">Local only</span>'
     : config.eulaAccepted
-      ? `<button id="tunnel-toggle-btn" type="button" class="badge ${playitPaused ? "warn paused" : "online"} tunnel-toggle" data-paused="${playitPaused ? "true" : "false"}" aria-pressed="${playitPaused ? "true" : "false"}" title="${playitPaused ? "Click to resume playit.gg tunnel" : "Click to pause playit.gg tunnel"}"><span class="dot"></span><span class="tunnel-label-idle">${playitPaused ? "Resume tunnel" : "Tunnel Enabled"}</span><span class="tunnel-label-hover">${playitPaused ? "Resume tunnel" : "Pause Tunnel"}</span></button>`
+      ? `<div class="tunnel-control">
+              <span id="tunnel-status" class="tunnel-status ${playitPaused ? "warn" : "online"}" role="status"><span class="dot"></span><span id="tunnel-status-text">${playitPaused ? "Public access paused" : "Public access on"}</span></span>
+              <button id="tunnel-toggle-btn" type="button" data-paused="${playitPaused ? "true" : "false"}" aria-label="${playitPaused ? "Resume" : "Pause"} public access">${playitPaused ? "Resume" : "Pause"}</button>
+            </div>`
       : '<span class="badge warn">Waiting for EULA</span>';
 
   // The hero shows the single best address to share (plus a saved LAN address); the Join card lists every option.
@@ -822,12 +852,10 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
   const selectedAddrTab = addrTabs.some((t) => t.key === heroChoice) ? heroChoice : addrTabs[0].key;
   const joinCardHtml = `<section class="card${config.playitConfigured && config.eulaAccepted && playitPaused ? " tunnel-paused" : ""}" id="join-card">
           <div class="card-head">
-            <div>
-              <span class="eyebrow">Connections</span>
-              <h2 class="card-title">Join Server</h2>
-            </div>
+            <h2 class="card-title">Join server</h2>
             ${tunnelBadge}
           </div>
+          <div id="tunnel-notice" class="inline-notice" role="alert"></div>
           <div class="addr-tabs" role="tablist" aria-label="Join addresses">
             ${addrTabs.map((t) => `<button type="button" role="tab" class="addr-tab" id="addr-tab-${t.key}" data-addr-tab="${t.key}" aria-controls="addr-panel-${t.key}" aria-selected="${t.key === selectedAddrTab}" tabindex="${t.key === selectedAddrTab ? 0 : -1}">${escapeHtml(t.label)}</button>`).join("")}
           </div>
@@ -844,27 +872,13 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
   const playersSectionHtml = config.eulaAccepted ? `
     <section class="card" id="players-card">
       <div class="card-head">
-        <div>
-          <span class="eyebrow">Players</span>
-          <h2 class="card-title">Who&#39;s Online</h2>
-        </div>
+        <h2 class="card-title">Who&#39;s online</h2>
         <span id="players-count" class="badge neutral">— / ${escapeHtml(config.maxPlayers)}</span>
       </div>
+      <div id="players-notice" class="inline-notice" role="status"></div>
       <div id="players-list" class="player-grid"></div>
       <div class="empty-state" id="player-state">
-        <svg class="campfire" viewBox="0 0 96 44" shape-rendering="crispEdges" aria-hidden="true">
-          <path fill="#10131a" d="M17 37h10v-2h42v2h11v3H66v2H29v-2H17z"/>
-          <path fill="#38483c" d="M12 35h5v-2h6v2h9v2H12zm52-1h6v-2h5v2h10v2H64zM3 38h7v1H3zm84-1h5v1h-5z"/>
-          <path fill="#719262" d="M17 32h2v-4h2v6h-4zm8 1v-3h2v3zm48 0v-5h2v3h2v2zm6-2h2v3h-2z"/>
-          <path fill="#713e32" d="M32 29h32v6h-4v4H36v-4h-4z"/>
-          <path fill="#b46538" d="M32 29h6v3h5v2h10v-2h6v-3h5v5h-6v2H38v-2h-6z"/>
-          <path fill="#ec9a52" d="M33 30h3v3h-3zm27 0h3v3h-3zM37 35h5v2h-5zm17 0h5v2h-5z"/>
-          <path fill="#db4727" d="M38 29v-9h3v4h2v-8h3v-5h2V7h2v6h3v6h2v4h2v-6h2v12h-2v3H40v-3z"/>
-          <path fill="#ff892c" d="M40 28v-4h3v2h2v-8h3v-6h2v5h2v5h2v4h2v-3h2v5h-3v3h-3v2h-9v-3h-3z"/>
-          <path fill="#ffcd52" d="M43 30v-4h3v-4h2v-4h2v6h2v3h2v4h-3v2h-7v-3zM35 14h2v2h-2zm18-9h2v2h-2zm6 6h1v2h-1z"/>
-          <path fill="#fff49c" d="M46 32v-4h2v-4h2v4h2v3h-2v2h-4z"/>
-          <path fill="#f58939" d="M41 8h2v3h-2zm5-7h1v2h-1zm19 17h1v2h-1zM30 22h1v2h-1z"/>
-        </svg>
+        ${CAMPFIRE_SVG}
         <p id="players-empty" class="hint">Waiting for server status…</p>
         <p id="players-last-seen" class="hint last-seen" hidden></p>
         <button id="players-invite-btn" class="copy-btn invite-btn" type="button" hidden><span aria-live="polite"></span></button>
@@ -879,7 +893,15 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
   <title>Minecraft Server — Pockets Edition</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <style>
+    @font-face {
+      font-family: "JetBrains Mono";
+      src: url("/brand/jetbrains-mono.woff2") format("woff2");
+      font-weight: 100 800;
+      font-display: swap;
+    }
     :root {
+      --radius: 10px;
+      --radius-sm: 6px;
       color-scheme: dark;
       --bg: #111312;
       --surface: #181a19;
@@ -891,6 +913,11 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       --brand: #6BCB8B;
       --brand-dim: rgba(107, 203, 139, 0.14);
       --brand-border: rgba(107, 203, 139, 0.36);
+      /* The world being played: the only card with its own colour. */
+      --live-bg: linear-gradient(135deg, #1d3157 0%, #18233a 48%, #151a23 100%);
+      --live-border: rgba(110, 160, 250, 0.38);
+      --live-tint: rgba(110, 160, 250, 0.12);
+      --live-muted: #a9b6cf;
       --warn: #e6b450;
       --warn-dim: rgba(230, 180, 80, 0.14);
       --warn-border: rgba(230, 180, 80, 0.36);
@@ -921,7 +948,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       background: rgba(255, 255, 255, 0.07);
       border: 1px solid rgba(255, 255, 255, 0.08);
       padding: 1px 6px;
-      border-radius: 5px;
+      border-radius: var(--radius-sm);
       color: #f3f5f4;
     }
     .wrap, .dashboard-grid, .connection-column, .server-column {
@@ -938,11 +965,17 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     }
     @media (min-width: 820px) {
       .dashboard-grid { grid-template-columns: minmax(0, 1.26fr) minmax(0, 1fr); }
+      /* Locked: joining and players sit side by side at equal height, and Manage opens as a full row below them. */
+      body.locked .dashboard-grid { align-items: stretch; }
+      body.locked .connection-column, body.locked .server-column { display: contents; }
+      body.locked #worlds-card { order: 1; grid-column: 1 / -1; }
+      body.locked #player-state { margin-block: auto; }
     }
     @media (max-width: 819px) {
       .connection-column, .server-column { display: contents; }
       body.locked #join-card, body:not(.locked) #worlds-card { order: -2; }
       #players-card { order: -1; }
+      #server-settings-card { order: 1; }
       body.locked #worlds-card.needs-world { order: -3; }
     }
     .edition-mark {
@@ -958,7 +991,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 14px;
+      border-radius: var(--radius);
       padding: clamp(14px, 2vw, 20px);
       min-width: 0;
       display: flex;
@@ -992,7 +1025,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       align-items: stretch;
       border: 1px solid var(--border-strong);
       background: var(--surface-2);
-      border-radius: 12px;
+      border-radius: var(--radius);
       overflow: hidden;
     }
     .hero-join[hidden] { display: none; }
@@ -1031,7 +1064,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       padding-top: 16px;
       border-top: 1px solid var(--border);
     }
-    #refresh-btn { margin-left: auto; }
+    .hero-actions { margin-left: auto; display: flex; align-items: center; gap: 16px; }
     #refresh-btn {
       display: inline-flex;
       align-items: center;
@@ -1093,7 +1126,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       flex: none;
       width: 48px;
       height: 48px;
-      border-radius: 10px;
+      border-radius: var(--radius);
       image-rendering: pixelated;
       background: var(--surface-2);
       border: 1px solid var(--border);
@@ -1120,15 +1153,6 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       gap: 12px;
       flex-wrap: wrap;
       margin-bottom: 12px;
-    }
-    .eyebrow {
-      display: block;
-      font-family: var(--mono);
-      font-size: 0.72rem;
-      text-transform: uppercase;
-      letter-spacing: 0.08em;
-      color: var(--brand);
-      margin-bottom: 3px;
     }
     .card-title {
       margin: 0;
@@ -1184,7 +1208,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     .check-item {
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: var(--radius);
       padding: 10px 12px;
       display: grid;
       gap: 4px;
@@ -1208,7 +1232,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       margin-bottom: 10px;
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: var(--radius);
     }
     .addr-tabs:has(> .addr-tab:only-child) { display: none; }
     .addr-tab {
@@ -1218,7 +1242,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       border: 1px solid transparent;
       color: var(--muted);
       padding: 7px 6px;
-      border-radius: 7px;
+      border-radius: var(--radius-sm);
       font-size: 0.82rem;
     }
     .addr-tab:hover { background: rgba(255, 255, 255, 0.05); color: var(--text); }
@@ -1256,7 +1280,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     .lan-edit-form {
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: var(--radius);
       padding: 12px 14px;
       display: grid;
       gap: 10px;
@@ -1268,17 +1292,11 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     .connect-box {
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: var(--radius);
       padding: 12px 14px;
     }
-    .connect-box.highlight {
-      border-color: var(--brand-border);
-      background: rgba(107, 203, 139, 0.06);
-    }
-    .highlight .label { color: var(--brand); }
     .connect-box .addr-note { margin: 6px 0 0; }
     .lan-section .addr-note[hidden] { display: none; }
-    #worlds-refresh-btn { display: inline-grid; place-items: center; padding: 8px 10px; }
     .address-row {
       display: flex;
       align-items: center;
@@ -1333,7 +1351,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       color: #f5cd79;
       width: 100%;
       padding: 9px 11px;
-      border-radius: 9px;
+      border-radius: var(--radius-sm);
       background: var(--warn-dim);
       border: 1px solid var(--warn-border);
     }
@@ -1360,7 +1378,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       background: #232625;
       color: var(--text);
       padding: 8px 14px;
-      border-radius: 8px;
+      border-radius: var(--radius-sm);
       font-size: 0.86rem;
       font-weight: 600;
       font-family: inherit;
@@ -1389,47 +1407,6 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       border-color: transparent;
     }
     button.primary:hover { background: #7dd89b; }
-    button.badge.tunnel-toggle {
-      min-width: 132px;
-      justify-content: center;
-      padding: 5px 11px;
-      border-radius: 999px;
-      font-size: 0.8rem;
-      font-weight: 600;
-      cursor: pointer;
-      transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
-    }
-    button.badge.tunnel-toggle.online {
-      background: var(--brand-dim);
-      color: var(--brand);
-      border-color: var(--brand-border);
-    }
-    button.badge.tunnel-toggle.warn {
-      background: var(--warn-dim);
-      color: #f5cd79;
-      border-color: var(--warn-border);
-    }
-    .tunnel-label-hover { display: none; }
-    button.badge.tunnel-toggle:hover:not(:disabled) .tunnel-label-idle,
-    button.badge.tunnel-toggle:focus-visible:not(:disabled) .tunnel-label-idle {
-      display: none;
-    }
-    button.badge.tunnel-toggle:hover:not(:disabled) .tunnel-label-hover,
-    button.badge.tunnel-toggle:focus-visible:not(:disabled) .tunnel-label-hover {
-      display: inline;
-    }
-    button.badge.tunnel-toggle.online:hover:not(:disabled),
-    button.badge.tunnel-toggle.online:focus-visible:not(:disabled) {
-      background: var(--warn-dim);
-      color: #f5cd79;
-      border-color: var(--warn-border);
-    }
-    button.badge.tunnel-toggle.paused:hover:not(:disabled),
-    button.badge.tunnel-toggle.paused:focus-visible:not(:disabled) {
-      background: var(--brand-dim);
-      color: var(--brand);
-      border-color: var(--brand-border);
-    }
     .tunnel-paused-note { display: none; margin: 0 0 10px; color: #f5cd79; font-size: 0.88rem; line-height: 1.5; }
     .tunnel-paused .tunnel-paused-note { display: block; }
     .tunnel-paused .highlight .addr-note, .tunnel-paused #copy-playit-btn { display: none; }
@@ -1469,7 +1446,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       background: var(--surface-2);
       color: var(--text);
       border: 1px solid var(--border-strong);
-      border-radius: 7px;
+      border-radius: var(--radius-sm);
       padding: 4px 8px;
       font-family: inherit;
       font-size: 0.84rem;
@@ -1478,22 +1455,16 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     }
     .setting-select:hover:not(:disabled) { border-color: var(--brand-border); }
     .setting-select:focus {
-      outline: none;
-      border-color: var(--brand-border);
-      box-shadow: 0 0 0 2px var(--brand-dim);
+      outline: 2px solid var(--brand);
+      outline-offset: 1px;
     }
     .setting-select:disabled { opacity: 0.55; cursor: progress; }
-    .settings-admin {
-      margin-top: 14px;
-      padding-top: 14px;
-      border-top: 1px solid var(--border);
-      display: grid;
-      gap: 10px;
-    }
+    .access-groups { display: grid; gap: 10px; }
+    #settings-notice.visible { margin-top: 12px; }
     .access-group {
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: var(--radius);
       padding: 10px 12px;
       display: grid;
       gap: 8px;
@@ -1560,14 +1531,13 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       background: var(--surface);
       color: var(--text);
       border: 1px solid var(--border-strong);
-      border-radius: 7px;
+      border-radius: var(--radius-sm);
       padding: 0 10px;
       font-size: 0.82rem;
     }
     .inline-add-form input:focus {
-      outline: none;
-      border-color: var(--brand-border);
-      box-shadow: 0 0 0 2px var(--brand-dim);
+      outline: 2px solid var(--brand);
+      outline-offset: 1px;
     }
     .inline-add-form button {
       height: 32px;
@@ -1604,7 +1574,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       gap: 10px;
       min-width: 0;
       padding: 7px 8px;
-      border-radius: 9px;
+      border-radius: var(--radius-sm);
     }
     .player:hover { background: rgba(255, 255, 255, 0.04); }
     .player-main { flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; }
@@ -1639,7 +1609,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       flex: 0 0 var(--size);
       width: var(--size);
       height: var(--size);
-      border-radius: 6px;
+      border-radius: var(--radius-sm);
       image-rendering: pixelated;
       background-color: #2a2d2b;
       background-image: url("/avatar-default.svg");
@@ -1667,10 +1637,8 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     .empty-state { text-align: center; }
     .empty-state.vacant {
       padding: 6px 0 12px;
-      background: radial-gradient(ellipse 105px 65px at 50% 45%, #eb7f3121, transparent);
     }
-    .campfire { display: block; width: min(185px, 100%); margin: 0 auto; }
-    .empty-state:not(.vacant) .campfire, #players-empty:empty { display: none; }
+    ${CAMPFIRE_CSS}    .empty-state:not(.vacant) .campfire, #players-empty:empty { display: none; }
     .empty-state .last-seen { margin-top: 4px; }
     .empty-state .last-seen strong { color: var(--text); }
     .empty-state .invite-btn { margin: 12px auto 0; min-width: 0; padding: 7px 14px; font-size: 0.82rem; }
@@ -1684,7 +1652,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     .notice {
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: var(--radius);
       padding: 12px 14px;
       font-size: 0.88rem;
       line-height: 1.5;
@@ -1695,7 +1663,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       background: var(--err-dim);
       border: 1px solid rgba(224,108,108,0.4);
       color: #f5b3b3;
-      border-radius: 10px;
+      border-radius: var(--radius);
       padding: 12px 14px;
       font-size: 0.88rem;
     }
@@ -1711,7 +1679,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       padding: 4px;
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: var(--radius);
       width: 100%;
     }
     .tool-tab {
@@ -1721,7 +1689,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       border: 1px solid transparent;
       color: var(--muted);
       padding: 8px 4px;
-      border-radius: 7px;
+      border-radius: var(--radius-sm);
       font-size: 0.84rem;
       font-weight: 600;
     }
@@ -1742,7 +1710,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       gap: 12px;
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: var(--radius);
       padding: 14px;
     }
     .form-row {
@@ -1770,7 +1738,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       background: #171a18;
       color: var(--text);
       border: 1px solid var(--border-strong);
-      border-radius: 8px;
+      border-radius: var(--radius-sm);
       padding: 0 12px;
       font-size: 0.88rem;
       font-family: var(--sans);
@@ -1791,7 +1759,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       color: var(--text);
       padding: 4px 10px;
       margin-right: 10px;
-      border-radius: 6px;
+      border-radius: var(--radius-sm);
       font-size: 0.8rem;
       font-weight: 600;
       cursor: pointer;
@@ -1801,9 +1769,8 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     }
     .field input[type="text"]:focus,
     .field select:focus {
-      outline: none;
-      border-color: var(--brand-border);
-      box-shadow: 0 0 0 2px var(--brand-dim);
+      outline: 2px solid var(--brand);
+      outline-offset: 1px;
     }
     .lock-box {
       display: flex;
@@ -1813,7 +1780,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       margin-bottom: 12px;
       padding: 12px;
       border: 1px solid var(--border);
-      border-radius: 12px;
+      border-radius: var(--radius);
       background: var(--surface-2);
     }
     .lock-icon {
@@ -1822,7 +1789,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       height: 36px;
       display: grid;
       place-items: center;
-      border-radius: 9px;
+      border-radius: var(--radius-sm);
       background: rgba(255, 255, 255, 0.06);
       color: var(--muted);
     }
@@ -1842,14 +1809,13 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       background: #171a18;
       color: var(--text);
       border: 1px solid var(--border-strong);
-      border-radius: 8px;
+      border-radius: var(--radius-sm);
       padding: 0 12px;
       font-size: 0.88rem;
     }
     .lock-controls input[type="password"]:focus {
-      outline: none;
-      border-color: var(--brand-border);
-      box-shadow: 0 0 0 2px var(--brand-dim);
+      outline: 2px solid var(--brand);
+      outline-offset: 1px;
     }
     body.locked #world-import-form,
     body.locked button.danger,
@@ -1946,7 +1912,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       overflow: auto;
       background: #101211;
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: var(--radius-sm);
       padding: 10px 12px;
       font-family: var(--mono);
       font-size: 0.74rem;
@@ -1998,12 +1964,20 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       min-width: 0;
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 12px;
+      border-radius: var(--radius);
       overflow: hidden;
       transition: border-color 0.15s ease;
     }
     .world-row:hover { border-color: var(--border-strong); }
-    .world-row.active { border-color: var(--brand-border); box-shadow: inset 0 0 0 1px var(--brand-border); }
+    .world-row.active, .world-row.active:hover { border-color: var(--live-border); background: var(--live-bg); }
+    .world-row.active .world-sub, .world-row.active .world-copy { color: var(--live-muted); }
+    .world-row.active .actions { justify-content: flex-end; }
+    .world-row.active .tag.version {
+      background: var(--live-tint);
+      border-color: var(--live-border);
+    }
+    .world-row.active .actions button.world-download { color: var(--live-muted); }
+    .world-row.active .actions button.world-download:hover { color: var(--text); background: var(--live-tint); }
     .world-row.pending { border-style: dashed; }
     .world-thumb {
       height: 40px;
@@ -2042,7 +2016,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       margin-top: 10px;
       padding: 12px 14px;
       border: 1px dashed var(--border-strong);
-      border-radius: 12px;
+      border-radius: var(--radius);
       background: transparent;
       color: var(--text);
       text-align: left;
@@ -2108,7 +2082,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     }
     .drop-zone {
       border: 1px dashed var(--border-strong);
-      border-radius: 10px;
+      border-radius: var(--radius);
       padding: 12px;
       background: rgba(255, 255, 255, 0.02);
       transition: border-color 0.15s ease, background 0.15s ease;
@@ -2139,7 +2113,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     }
     .inline-notice {
       display: none;
-      border-radius: 10px;
+      border-radius: var(--radius);
       padding: 10px 12px;
       font-size: 0.85rem;
       line-height: 1.45;
@@ -2166,7 +2140,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       background: var(--surface);
       color: var(--text);
       border: 1px solid var(--border-strong);
-      border-radius: 14px;
+      border-radius: var(--radius);
       padding: 20px;
       box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
     }
@@ -2192,7 +2166,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       background: var(--warn-dim);
       border: 1px solid var(--warn-border);
       color: #f5cd79;
-      border-radius: 10px;
+      border-radius: var(--radius);
       padding: 12px 14px;
       font-size: 0.86rem;
       line-height: 1.5;
@@ -2201,7 +2175,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     .upgrade-option-box {
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: var(--radius);
       padding: 12px 14px;
       display: grid;
       gap: 10px;
@@ -2245,6 +2219,55 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       color: var(--muted);
       font-size: 0.8rem;
     }
+
+    /* Text links need more than color to stand out. */
+    .hint a, .steps a, .footer a:not(.edition-mark) { text-decoration: underline; text-underline-offset: 2px; }
+    .tunnel-control { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
+    .tunnel-status { display: inline-flex; align-items: center; gap: 7px; font-size: 0.8rem; font-weight: 600; }
+    .tunnel-status.online { color: var(--brand); }
+    .tunnel-status.warn { color: #f5cd79; }
+    #tunnel-notice.visible { margin-bottom: 10px; }
+    .whitelist-note { flex-wrap: wrap; align-items: center; }
+    .whitelist-note > span { flex: 1; min-width: 160px; }
+    #tunnel-whitelist-btn[hidden] { display: none; }
+    .inline-notice button { margin-left: 10px; padding: 3px 10px; font-size: 0.8rem; }
+    .inline-notice a { color: inherit; font-weight: 600; text-decoration: underline; }
+    #startup-error p { margin: 0; }
+    #startup-error code { display: block; margin-top: 8px; padding: 6px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .hero-card.is-failed .startup-step { color: #f59b9b; }
+    .hero-card.is-failed .startup-steps li.current .seg-fill { background: var(--err); animation: none; width: 100%; }
+    .hero-card.is-stale .stats-grid { opacity: 0.45; }
+    .setup-options { margin-top: 14px; }
+    .setup-options .checklist { margin-top: 12px; }
+    /* Visitors get status, how to join and who's online. Everything else waits behind Manage. */
+    body.locked #server-settings-card, body.locked:not(.show-lock) #worlds-card:not(.needs-world) { display: none; }
+    body.locked #worlds-card .lock-box { margin-bottom: 0; }
+    body.locked .tunnel-footer, body.locked #join-card .tunnel-details,
+    body.locked #tunnel-toggle-btn[data-paused="false"] { display: none; }
+    #confirm-alt[hidden] { display: none; }
+    h1 { overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+    .is-down .hero-join .addr, .is-down .connect-box .addr { color: var(--muted); font-weight: 400; }
+    .player-add { flex: none; padding: 4px 10px; font-size: 0.78rem; }
+    #players-notice.visible { margin-bottom: 10px; }
+    .world-row .actions button.world-download { flex: none; display: grid; place-items: center; padding: 9px; background: transparent; border-color: transparent; color: var(--muted); }
+    .world-row .actions button.world-download:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+        body.setup #join-card, body.setup #server-settings-card, body.setup #access-card { display: none; }
+    body.setup .dashboard-grid { grid-template-columns: minmax(0, 1fr); }
+    .worlds-expand { display: none; width: 100%; margin-top: 10px; }
+    .world-row button.danger, .player-chip button { min-width: 24px; min-height: 24px; }
+    .toggle-pill, button.link-btn, #refresh-btn, .tunnel-details summary { min-height: 24px; }
+    @media (max-width: 819px) {
+      .worlds-expand:not([hidden]) { display: block; }
+      #worlds-list.collapsed > :not(.is-current) { display: none; }
+    }
+    @media (pointer: coarse) {
+      button, .setting-select, .inline-add-form input, .inline-add-form button { min-height: 40px; }
+      .toggle-pill, button.link-btn, #refresh-btn { min-height: 40px; }
+      .world-copy, .player-chip button, .world-row button.danger, .world-row .actions button.world-download { min-width: 40px; min-height: 40px; place-items: center; }
+      .player-chip { padding: 0 0 0 12px; }
+      .tunnel-details summary, .other-worlds summary { padding: 12px 0; }
+      a.world-link { min-height: 40px; }
+    }
   </style>
 </head>
 <body class="${bodyClass}">
@@ -2255,7 +2278,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           <img id="server-icon" src="/favicon.svg" alt="">
           <div class="brand-text">
             <div class="server-title">
-              <h1>Minecraft Java Server</h1>
+              <h1 id="server-name">${escapeHtml(serverName || "Minecraft Java Server")}</h1>
               <span id="server-status" class="${initialStatus}" role="status">
                 <span class="dot"></span>
                 <span id="status-text">${escapeHtml(initialStatusText)}</span>
@@ -2304,10 +2327,13 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         <div id="startup-error" class="inline-notice err"></div>
         <pre id="startup-log" class="startup-log" hidden></pre>
       </div>
-        <button id="refresh-btn" type="button" title="Refresh now" aria-label="Refresh server status">
+        <div class="hero-actions">
+        <button id="refresh-btn" type="button" title="Refresh now">
           <span class="dot"></span>
           <span id="stat-checked">Checking…</span>
         </button>
+        <button id="hero-manage-btn" class="locked-only" type="button" aria-expanded="${noWorld ? "true" : "false"}" aria-controls="worlds-card">Manage</button>
+        </div>
       </div>` : ""}
     </header>
 
@@ -2320,18 +2346,14 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         ${unlocked ? "" : joinCardHtml}
         <section class="card${noWorld ? " needs-world" : ""}" id="worlds-card">
           <div class="card-head">
-            <div>
-              <span class="eyebrow">Server management</span>
-              <h2 class="card-title">Worlds &amp; Versions</h2>
-            </div>
+            <h2 class="card-title"><span class="locked-only">Manage server</span><span class="admin-only">Worlds &amp; versions</span></h2>
             <div class="actions">
-              <button id="worlds-refresh-btn" type="button" aria-label="Refresh worlds" title="Refresh worlds"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11a9 9 0 1 0-2 7M21 4v7h-7"/></svg></button>
               ${passwordConfigured ? '<button id="admin-lock-btn" class="admin-only" type="button">Lock</button>' : ""}
             </div>
           </div>
           <div id="no-world-banner" class="inline-notice warn${noWorld ? " visible" : ""}" role="alert">${escapeHtml(noWorldBannerText)}</div>
           ${lockBoxHtml}
-          <div id="world-tools" class="world-tools">
+          <div id="world-tools" class="world-tools admin-only">
             <div class="tool-tabs admin-only" role="group" aria-label="World tools">
               <button type="button" class="tool-tab" data-world-tab="saved" aria-pressed="true" aria-controls="world-saved">Saved worlds</button>
               <button type="button" class="tool-tab" data-world-tab="create" aria-pressed="false" aria-controls="world-create-form">New world</button>
@@ -2343,21 +2365,23 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               <div id="worlds-list" class="world-list">
                 <div class="hint">Loading worlds…</div>
               </div>
+              <button id="worlds-expand-btn" class="worlds-expand" type="button" aria-controls="worlds-list" aria-expanded="false" hidden>Show all worlds</button>
               <button id="quick-import-btn" class="quick-import admin-only" type="button">
                 <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
                 <span>Drop a world <code>.zip</code> here or <strong>browse</strong><small>Java Edition saves · convert Bedrock worlds at chunker.app first</small></span>
               </button>
             </div>
             <form id="world-create-form" class="import-form world-panel admin-only" hidden>
-              <div class="label">Create New World on <span id="new-world-version">${escapeHtml(displayNewWorldVersion)}</span></div>
+              <div class="label">Create new world on <span id="new-world-version">${escapeHtml(displayNewWorldVersion)}</span></div>
               <p class="hint">Generates a fresh world on the next restart. Existing worlds stay saved so you can switch back anytime.</p>
               <div class="form-row">
                 <div class="field">
-                  <label class="label" for="new-world-name">World Name</label>
-                  <input id="new-world-name" type="text" placeholder="e.g. survival-2" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}" required>
+                  <label class="label" for="new-world-name">World name</label>
+                  <input id="new-world-name" type="text" placeholder="e.g. survival-2" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}" aria-describedby="new-world-name-hint" required>
+                  <p class="hint" id="new-world-name-hint">Letters, numbers, hyphens and underscores. Spaces become hyphens.</p>
                 </div>
                 <div class="field">
-                  <label class="label" for="new-world-type">World Type</label>
+                  <label class="label" for="new-world-type">World type</label>
                   <select id="new-world-type">
                     <option value="DEFAULT">Default</option>
                     <option value="FLAT">Superflat</option>
@@ -2370,7 +2394,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
                 versionOptions.length > 1
                   ? `<div class="form-row">
                 <div class="field">
-                  <label class="label" for="new-world-version-select">Minecraft Version</label>
+                  <label class="label" for="new-world-version-select">Minecraft version</label>
                   <select id="new-world-version-select">${newWorldVersionOptionsHtml}</select>
                 </div>
                 <div class="field">
@@ -2384,22 +2408,23 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               </div>`
               }
               <div class="actions">
-                <button id="world-create-btn" class="primary" type="submit">${versionState.canRestart ? "Create &amp; Restart" : "Create World"}</button>
+                <button id="world-create-btn" class="primary" type="submit">${versionState.canRestart ? "Create &amp; restart" : "Create world"}</button>
               </div>
             </form>
 
             <form id="world-import-form" class="import-form world-panel admin-only" hidden>
-              <div class="label">Import Existing World (.zip)</div>
-              <p class="hint">Importing adds a saved world without restarting your server.</p>
+              <div class="label">Import existing world (.zip)</div>
+              <p class="hint">Importing adds a saved world without restarting your server. Maximum ${maxUploadLabel}.</p>
               <div id="world-drop-zone" class="drop-zone">
                 <div class="form-row">
                   <div class="field">
-                    <label class="label" for="world-file">World ZIP Archive</label>
+                    <label class="label" for="world-file">World .zip file</label>
                     <input id="world-file" type="file" accept=".zip,application/zip" required>
                   </div>
                   <div class="field">
-                    <label class="label" for="world-name">World Name</label>
-                    <input id="world-name" type="text" placeholder="e.g. castle-world" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}" required>
+                    <label class="label" for="world-name">World name</label>
+                    <input id="world-name" type="text" placeholder="e.g. castle-world" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}" aria-describedby="world-name-hint" required>
+                    <p class="hint" id="world-name-hint">Letters, numbers, hyphens and underscores. Spaces become hyphens.</p>
                   </div>
                 </div>
                 <p class="hint" style="margin-top:8px;">
@@ -2414,37 +2439,37 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               </div>
 
               <div class="actions">
-                <button id="world-import-btn" class="primary" type="submit">Import World</button>
+                <button id="world-import-btn" class="primary" type="submit">Import world</button>
               </div>
             </form>
           </div>
         </section>
-        ${unlocked ? joinCardHtml : ""}
-      </div>
-      <div class="server-column">
-        ${playersSectionHtml}
         <section class="card" id="server-settings-card">
           <div class="card-head">
-            <div>
-              <span class="eyebrow">Configuration</span>
-              <h2 class="card-title" id="server-settings-title">Server Settings</h2>
-            </div>
+            <h2 class="card-title" id="server-settings-title">Server settings</h2>
           </div>
           <table class="settings-table" aria-labelledby="server-settings-title">
             <tbody>
               <tr><th scope="row">Server type</th><td>${safeType}</td></tr>
-              <tr><th scope="row">Target version</th><td id="settings-version">${escapeHtml(selectedVersion)}</td></tr>
-              <tr><th scope="row">Selected world</th><td id="settings-level">${escapeHtml(selectedLevel)}</td></tr>
-              <tr><th scope="row">Game mode</th><td id="settings-mode"${modeTitleAttr}><span class="locked-only" id="settings-mode-value">${safeMode}</span><select id="settings-mode-select" class="setting-select admin-only" aria-label="Game mode">${modeOptionsHtml}</select></td></tr>
-              <tr><th scope="row">Difficulty</th><td id="settings-difficulty"${difficultyTitleAttr}><span class="locked-only" id="settings-difficulty-value">${safeDifficulty}</span><select id="settings-difficulty-select" class="setting-select admin-only" aria-label="Difficulty">${difficultyOptionsHtml}</select></td></tr>
-              <tr><th scope="row">JVM memory</th><td>${safeMemory}</td></tr>
+              <tr><th scope="row">Game mode</th><td id="settings-mode"${modeTitleAttr}><select id="settings-mode-select" class="setting-select" aria-label="Game mode">${modeOptionsHtml}</select></td></tr>
+              <tr><th scope="row">Difficulty</th><td id="settings-difficulty"${difficultyTitleAttr}><select id="settings-difficulty-select" class="setting-select" aria-label="Difficulty">${difficultyOptionsHtml}</select></td></tr>
+              <tr><th scope="row">Memory</th><td>${safeMemory}</td></tr>
               <tr><th scope="row">Max players</th><td id="settings-max-players">${safeMaxPlayers}</td></tr>
-              <tr><th scope="row">Operators</th><td id="settings-ops">${escapeHtml(opsLabel)}</td></tr>
-              <tr><th scope="row">Whitelist</th><td${whitelistRisky ? ' class="warn" title="Public access is unrestricted when the tunnel is enabled"' : ""} id="settings-whitelist">${escapeHtml(whitelistLabel)}${whitelistRisky ? " ⚠" : ""}</td></tr>
             </tbody>
           </table>
-          <div id="settings-admin-panel" class="settings-admin admin-only">
-            <div id="settings-notice" class="inline-notice" role="status"></div>
+          <div id="settings-notice" class="inline-notice" role="status"></div>
+          <p class="hint">Change type, memory or max players in Pockets <strong>Runtime variables</strong>.</p>
+        </section>
+      </div>
+      <div class="server-column">
+        ${playersSectionHtml}
+        ${unlocked ? joinCardHtml : ""}
+        <section class="card admin-only" id="access-card">
+          <div class="card-head">
+            <h2 class="card-title">Player access</h2>
+          </div>
+          <div class="access-groups">
+            <div id="access-notice" class="inline-notice" role="status"></div>
             <div class="access-group">
               <div class="access-head">
                 <span class="label">Whitelist</span>
@@ -2467,7 +2492,6 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               </form>
             </div>
           </div>
-          <p class="hint">Switch worlds and versions in <a href="#worlds-card">Worlds &amp; Versions</a>. In-game changes appear here; change type, memory, or max players in Pockets <strong>Runtime variables</strong>.</p>
         </section>
       </div>
     </div>
@@ -2503,7 +2527,19 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       <div id="switch-error" class="inline-notice err" role="alert"></div>
       <div class="actions">
         <button id="switch-cancel" type="button" autofocus>Cancel</button>
-        <button id="switch-confirm" class="primary" type="submit">Switch &amp; Restart</button>
+        <button id="switch-confirm" class="primary" type="submit">Switch &amp; restart</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="confirm-dialog" class="upgrade-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+    <form method="dialog" class="upgrade-dialog-stack">
+      <h3 id="confirm-title"></h3>
+      <p class="hint" id="confirm-text"></p>
+      <div class="actions">
+        <button value="cancel" autofocus>Cancel</button>
+        <button id="confirm-alt" value="alt" hidden></button>
+        <button id="confirm-ok" value="ok"></button>
       </div>
     </form>
   </dialog>
@@ -2536,6 +2572,61 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       var skinStates = {};
       var lastPresence = null;
       var lastCheckedAt = 0;
+      var lastAccess = null;
+      var MAX_UPLOAD_BYTES = ${maxUploadBytes};
+      var MAX_UPLOAD_LABEL = "${maxUploadLabel}";
+
+      var serverName = ${JSON.stringify(serverName).replace(/</g, "\\u003c")};
+      var serverNameEl = document.getElementById("server-name");
+      // The first line of the message of the day is the heading; returns any second line.
+      function applyServerName(motd) {
+        var lines = String(motd || "").split(String.fromCharCode(10)).map(function (l) { return l.trim(); }).filter(Boolean);
+        serverName = ${DEFAULT_MOTD_RE}.test(lines[0] || "") ? "" : lines[0];
+        serverNameEl.textContent = serverName || "Minecraft Java Server";
+        return lines.slice(1).join(" ");
+      }
+
+      function setPageTitle(text) {
+        document.title = text ? text + " · " + (serverName ? serverName.slice(0, 40) : "Minecraft") : "Minecraft Server — Pockets Edition";
+      }
+
+      // Resolves true only when the person confirms; Escape and Cancel both count as no.
+      // With altAction there are two ways to go ahead, and the result is "ok" or "alt".
+      function askConfirm(title, text, action, kind, altAction) {
+        var alt = document.getElementById("confirm-alt");
+        alt.hidden = !altAction;
+        alt.textContent = altAction || "";
+        var dialog = document.getElementById("confirm-dialog");
+        var ok = document.getElementById("confirm-ok");
+        document.getElementById("confirm-title").textContent = title;
+        document.getElementById("confirm-text").textContent = text;
+        ok.textContent = action;
+        ok.className = kind || "primary";
+        dialog.returnValue = "";
+        dialog.showModal();
+        return new Promise(function (resolve) {
+          dialog.addEventListener("close", function () { resolve(dialog.returnValue === "ok" || dialog.returnValue === "alt" ? dialog.returnValue : false); }, { once: true });
+        });
+      }
+
+      // Spaces become hyphens as you type; anything else that isn't allowed gets a specific message.
+      function bindWorldName(input) {
+        if (!input) return;
+        input.addEventListener("input", function () {
+          if (/\\s/.test(input.value)) {
+            var at = input.selectionStart;
+            input.value = input.value.replace(/\\s/g, "-");
+            input.setSelectionRange(at, at);
+          }
+          var v = input.value;
+          input.setCustomValidity(!v || /^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(v) ? ""
+            : /^[^A-Za-z0-9]/.test(v) ? "Start the name with a letter or number."
+            : "Use only letters, numbers, hyphens and underscores.");
+        });
+      }
+      ["new-world-name", "world-name", "upgrade-backup-name"].forEach(function (id) {
+        bindWorldName(document.getElementById(id));
+      });
 
       function setServerStatus(kind, text) {
         serverStatus.className = kind;
@@ -2558,6 +2649,17 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         return formatDuration(ms) + " ago";
       }
 
+      var addingPlayer = "";
+      if (playersList) playersList.addEventListener("click", function (e) {
+        var btn = e.target.closest("[data-whitelist-add]");
+        if (!btn || btn.disabled) return;
+        addingPlayer = btn.dataset.whitelistAdd;
+        sendAccessUpdate({ action: "whitelist-add", player: addingPlayer }, [btn], function () {
+          addingPlayer = "";
+          (playersList.querySelector("[data-whitelist-add]") || refreshBtn).focus({ preventScroll: true });
+        }, document.getElementById("players-notice"), function () { addingPlayer = ""; });
+      });
+
       var inviteAddress = "";
       var inviteLabel = playersInvite && playersInvite.querySelector("span");
       var publicAddr = document.getElementById("playit-address");
@@ -2570,7 +2672,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         heroAddrEl.textContent = choice === "public" ? publicAddr.textContent.trim()
           : choice === "lan" ? savedLanAddress
           : addrEl ? addrEl.textContent.trim() : heroAddrEl.textContent;
-        heroAddrLabel.textContent = "Join address · " + (choice === "public" ? "Public"
+        heroAddrLabel.textContent = (document.body.classList.contains("is-down") ? "Not joinable right now · " : "Join address · ") + (choice === "public" ? "Public"
           : choice === "lan" ? "Home Wi-Fi" : heroJoin.getAttribute("data-local-label"));
         // Alongside a public address, also surface a saved LAN address for friends on the same Wi-Fi.
         var heroLan = document.getElementById("hero-lan");
@@ -2813,6 +2915,8 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           playersCount.className = total > 0 ? "badge online" : "badge neutral";
         }
 
+        // The list is rebuilt on every poll; put keyboard focus back where it was.
+        var focusedAdd = playersList.contains(document.activeElement) ? document.activeElement.dataset.whitelistAdd : "";
         playersList.textContent = "";
         players.forEach(function (p) {
           var session = sessions[p.id ? "id:" + p.id : "name:" + p.name.toLowerCase()];
@@ -2842,6 +2946,17 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           }
           row.appendChild(avatar);
           row.appendChild(main);
+          if (/^[A-Za-z0-9_]{1,16}$/.test(p.name) && lastAccess && Array.isArray(lastAccess.whitelist) &&
+              !lastAccess.whitelist.some(function (n) { return n.toLowerCase() === p.name.toLowerCase(); })) {
+            var addBtn = document.createElement("button");
+            addBtn.type = "button";
+            addBtn.className = "player-add admin-only";
+            addBtn.textContent = "Add to whitelist";
+            addBtn.setAttribute("aria-label", "Add to whitelist: " + p.name);
+            addBtn.dataset.whitelistAdd = p.name;
+            addBtn.disabled = addingPlayer === p.name;
+            row.appendChild(addBtn);
+          }
           if (session && session.since) {
             var since = new Date(session.since);
             var time = document.createElement("span");
@@ -2852,6 +2967,12 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           }
           playersList.appendChild(row);
         });
+
+        if (focusedAdd) {
+          var refocus = Array.from(playersList.querySelectorAll("[data-whitelist-add]"));
+          var same = refocus.find(function (b) { return b.dataset.whitelistAdd === focusedAdd; }) || refocus[0];
+          if (same) same.focus({ preventScroll: true });
+        }
 
         var hidden = total - players.length;
         if (hidden > 0 && players.length > 0) {
@@ -2922,7 +3043,6 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       }
 
       var worldsListEl = document.getElementById("worlds-list");
-      var worldsRefreshBtn = document.getElementById("worlds-refresh-btn");
       var worldToolTabs = document.querySelectorAll("[data-world-tab]");
       var createForm = document.getElementById("world-create-form");
       var newWorldNameInput = document.getElementById("new-world-name");
@@ -2941,8 +3061,23 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
 
       var nameAutoFilled = true;
       var uploading = false;
+      var noticeTimers = new Map();
+      // Messages about something still running, or a problem that hasn't gone away, must stay up.
+      function noticeIsNeeded(el) {
+        return el === worldNotice && Boolean(pendingSwitch || preparingDownload || uploading || (worldData && !worldData.canImport));
+      }
+      // Success messages clear themselves; longer ones stay longer. Errors, and anything with a button, stay until dealt with.
+      function expireNotice(el, delay) {
+        noticeTimers.set(el, setTimeout(function () {
+          if (el.querySelector("button")) return;
+          if (noticeIsNeeded(el) || el.matches(":hover")) expireNotice(el, 2000);
+          else setInlineNotice(el, "", "");
+        }, delay));
+      }
       function setInlineNotice(el, kind, message) {
         if (!el) return;
+        clearTimeout(noticeTimers.get(el));
+        noticeTimers.delete(el);
         if (!message) {
           el.textContent = "";
           el.className = "inline-notice";
@@ -2950,6 +3085,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         }
         el.textContent = message;
         el.className = "inline-notice visible " + (kind === "ok" ? "ok" : kind === "warn" ? "warn" : "err");
+        if (kind === "ok") expireNotice(el, Math.max(6000, message.length * 90));
       }
 
       var worldsCard = document.getElementById("worlds-card");
@@ -2960,18 +3096,13 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       var newWorldVersionSelect = document.getElementById("new-world-version-select");
       var versionChips = document.getElementById("version-chips");
       var versionHint = document.getElementById("version-hint");
-      var settingsVersion = document.getElementById("settings-version");
-      var settingsLevel = document.getElementById("settings-level");
       var settingsMode = document.getElementById("settings-mode");
-      var settingsModeValue = document.getElementById("settings-mode-value");
       var settingsModeSelect = document.getElementById("settings-mode-select");
       var settingsDifficulty = document.getElementById("settings-difficulty");
-      var settingsDifficultyValue = document.getElementById("settings-difficulty-value");
       var settingsDifficultySelect = document.getElementById("settings-difficulty-select");
       var settingsMaxPlayers = document.getElementById("settings-max-players");
-      var settingsOps = document.getElementById("settings-ops");
-      var settingsWhitelist = document.getElementById("settings-whitelist");
       var settingsNotice = document.getElementById("settings-notice");
+      var accessNotice = document.getElementById("access-notice");
       var whitelistToggleBtn = document.getElementById("whitelist-toggle-btn");
       var whitelistChips = document.getElementById("whitelist-chips");
       var whitelistAddForm = document.getElementById("whitelist-add-form");
@@ -2981,6 +3112,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       var opsAddInput = document.getElementById("ops-add-input");
       var tunnelWhitelistNote = document.getElementById("tunnel-whitelist-note");
       var tunnelWhitelistIconPath = document.getElementById("tunnel-whitelist-icon-path");
+      var tunnelWhitelistBtn = document.getElementById("tunnel-whitelist-btn");
       var tunnelWhitelistText = document.getElementById("tunnel-whitelist-text");
       var lastModeVal = settingsModeSelect ? settingsModeSelect.value : "";
       var lastDifficultyVal = settingsDifficultySelect ? settingsDifficultySelect.value : "";
@@ -2992,7 +3124,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       var pendingSwitch = null;
       var selectionRevision = 0;
       var currentNoWorld = ${noWorld ? "true" : "false"};
-      var selectedId = settingsVersion.textContent;
+      var selectedId = ${JSON.stringify(String(selectedVersion)).replace(/</g, "\\u003c")};
 
       function showWorldPanel(mode) {
         worldToolTabs.forEach(function (tab) {
@@ -3003,9 +3135,17 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         importForm.hidden = mode !== "import";
       }
 
-      if (worldLink) worldLink.parentElement.addEventListener("click", function () { showWorldPanel("saved"); });
+      if (worldLink) worldLink.parentElement.addEventListener("click", function (e) {
+        showWorldPanel("saved");
+        if (!document.body.classList.contains("locked")) return;
+        e.preventDefault();
+        flashLock("", "");
+      });
       worldToolTabs.forEach(function (tab) {
-        tab.addEventListener("click", function () { showWorldPanel(tab.dataset.worldTab); });
+        tab.addEventListener("click", function () {
+          if (!noticeIsNeeded(worldNotice)) setInlineNotice(worldNotice, "", "");
+          showWorldPanel(tab.dataset.worldTab);
+        });
       });
 
       function resolvedVersion(id) {
@@ -3020,8 +3160,8 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       function syncNewWorldVersionLabel() {
         var version = newWorldVersionSelect ? newWorldVersionSelect.value : selectedId;
         newWorldVersionEl.textContent = resolvedVersion(version);
-        createBtn.textContent = currentNoWorld && EULA_ACCEPTED ? "Create & Start"
-          : worldData && worldData.canRestart ? "Create & Restart" : "Create world";
+        createBtn.textContent = currentNoWorld && EULA_ACCEPTED ? "Create & start"
+          : worldData && worldData.canRestart ? "Create & restart" : "Create world";
       }
 
       createBtn.disabled = true;
@@ -3048,7 +3188,9 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       if (versionChips) {
         versionChips.addEventListener("click", function (e) {
           var chip = e.target.closest(".chip");
-          if (chip) chooseVersion(chip.dataset.version);
+          if (!chip) return;
+          worldsExpanded = true;
+          chooseVersion(chip.dataset.version);
         });
       }
 
@@ -3056,8 +3198,6 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         var changed = selectedId !== v.selected || currentNoWorld !== v.noWorld;
         selectedId = v.selected;
         currentNoWorld = v.noWorld;
-        settingsVersion.textContent = selectedId;
-        settingsLevel.textContent = currentNoWorld ? "None" : v.selectedLevel;
         if (worldLink) {
           worldLink.textContent = currentNoWorld ? "Choose a world" : v.runningLevel;
           worldLink.parentElement.classList.toggle("needs", currentNoWorld);
@@ -3077,29 +3217,35 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         if (changed) chooseVersion(currentNoWorld ? selectedId : "");
       }
 
+      var tunnelNotice = document.getElementById("tunnel-notice");
+      var tunnelStatus = document.getElementById("tunnel-status");
+      var tunnelStatusText = document.getElementById("tunnel-status-text");
       function setTunnelPaused(paused) {
         if (!tunnelToggleBtn) return;
         var isPaused = Boolean(paused);
         tunnelToggleBtn.setAttribute("data-paused", isPaused ? "true" : "false");
-        tunnelToggleBtn.setAttribute("aria-pressed", isPaused ? "true" : "false");
-        tunnelToggleBtn.setAttribute("title", isPaused ? "Click to resume playit.gg tunnel" : "Click to pause playit.gg tunnel");
-        tunnelToggleBtn.className = "badge " + (isPaused ? "warn paused" : "online") + " tunnel-toggle";
-        var idleEl = tunnelToggleBtn.querySelector(".tunnel-label-idle");
-        var hoverEl = tunnelToggleBtn.querySelector(".tunnel-label-hover");
-        if (idleEl) idleEl.textContent = isPaused ? "Resume tunnel" : "Tunnel Enabled";
-        if (hoverEl) hoverEl.textContent = isPaused ? "Resume tunnel" : "Pause Tunnel";
+        tunnelToggleBtn.textContent = isPaused ? "Resume" : "Pause";
+        tunnelToggleBtn.setAttribute("aria-label", (isPaused ? "Resume" : "Pause") + " public access");
+        tunnelStatus.className = "tunnel-status " + (isPaused ? "warn" : "online");
+        var text = isPaused ? "Public access paused" : "Public access on";
+        if (tunnelStatusText.textContent !== text) tunnelStatusText.textContent = text;
         if (joinCard) joinCard.classList.toggle("tunnel-paused", isPaused);
         syncHeroAddress();
       }
 
       if (tunnelToggleBtn) {
-        tunnelToggleBtn.addEventListener("click", function () {
+        tunnelToggleBtn.addEventListener("click", async function () {
           if (document.body.classList.contains("locked")) {
-            flashLock("Enter the dashboard password to pause or resume the tunnel.", "tunnel");
+            flashLock("Enter the dashboard password to pause or resume public access.", "tunnel");
             return;
           }
           var nextPaused = tunnelToggleBtn.getAttribute("data-paused") !== "true";
+          var online = lastStatusMc && lastStatusMc.online ? lastStatusMc.playersOnline : 0;
+          if (nextPaused && online > 0 && !(await askConfirm("Pause public access?",
+            (online === 1 ? "1 player is" : online + " players are") + " online. Anyone who joined through the public address will be disconnected.",
+            "Pause public access", "warn-btn"))) return;
           tunnelToggleBtn.disabled = true;
+          setInlineNotice(tunnelNotice, "", "");
           fetch("/api/playit", {
             method: "POST",
             headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -3116,10 +3262,11 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               setTunnelPaused(body.paused);
             })
             .catch(function (err) {
-              showError("Unable to update playit.gg tunnel: " + (err && err.message ? err.message : "network error"));
+              setInlineNotice(tunnelNotice, "err", "Could not " + (nextPaused ? "pause" : "resume") + " public access: " + (err && err.message ? err.message : "network error"));
             })
             .then(function () {
               tunnelToggleBtn.disabled = false;
+              if (!document.body.classList.contains("locked")) tunnelToggleBtn.focus({ preventScroll: true });
             });
         });
       }
@@ -3132,7 +3279,12 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       var adminNotice = document.getElementById("admin-notice");
 
       var unlockDestination = "";
+      function showLock(open) {
+        document.body.classList.toggle("show-lock", open);
+        if (heroManageBtn) heroManageBtn.setAttribute("aria-expanded", String(open));
+      }
       function flashLock(message, destination) {
+        showLock(true);
         unlockDestination = destination;
         if (!adminLock) return;
         var targets = [adminLock];
@@ -3153,9 +3305,10 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       }
 
       function setUnlocked(unlocked) {
+        showLock(!EULA_ACCEPTED);
         document.body.classList.toggle("locked", !unlocked);
         if (adminLock) adminLock.classList.toggle("unlocked", !!unlocked);
-        if (unlocked) worldsCard.after(joinCard);
+        if (unlocked) document.getElementById("access-card").before(joinCard);
         else worldsCard.before(joinCard);
         if (unlocked && worldData) renderWorlds(worldData);
         if (!unlocked) {
@@ -3163,6 +3316,8 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           showWorldPanel("saved");
           chooseVersion(currentNoWorld ? selectedId : "");
           setInlineNotice(settingsNotice, "", "");
+          setInlineNotice(accessNotice, "", "");
+          lastAccess = null;
           renderChipList(whitelistChips, [], "whitelist", "No whitelisted players yet.");
           renderChipList(opsChips, [], "op", "No operators yet.");
         }
@@ -3174,6 +3329,26 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           flashLock("Your session expired. Enter the dashboard password again.", destination || "");
         }
       }
+
+      function showSignInBlocked() {
+        var framed = window.self !== window.top;
+        setInlineNotice(adminNotice, "warn", framed
+          ? "Your password is correct, but your browser blocked sign-in inside this frame. "
+          : "Your password is correct, but your browser blocked the sign-in cookie. Allow cookies for this page, then try again.");
+        if (!framed) return;
+        var link = document.createElement("a");
+        link.href = window.location.href;
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.textContent = "Open in a new tab";
+        adminNotice.appendChild(link);
+      }
+
+      var heroManageBtn = document.getElementById("hero-manage-btn");
+      if (heroManageBtn) heroManageBtn.addEventListener("click", function () {
+        if (document.body.classList.contains("show-lock") && !currentNoWorld) showLock(false);
+        else flashLock("", "");
+      });
 
       if (adminUnlockForm) {
         adminUnlockForm.addEventListener("submit", function (e) {
@@ -3194,6 +3369,15 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               });
             })
             .then(function () {
+              // The browser can silently drop the cookie (for example inside a frame on another site).
+              return fetch("/api/session", { headers: { Accept: "application/json" }, cache: "no-store" })
+                .then(function (res) { return res.json(); });
+            })
+            .then(function (session) {
+              if (!session || !session.unlocked) {
+                showSignInBlocked();
+                return;
+              }
               if (adminPassword) adminPassword.value = "";
               setUnlocked(true);
               loadWorlds();
@@ -3206,6 +3390,9 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
                 selectAddrTab("public");
                 tunnelToggleBtn.focus();
                 joinCard.scrollIntoView({ block: "center" });
+              } else if (unlockDestination === "whitelist") {
+                whitelistToggleBtn.focus({ preventScroll: true });
+                whitelistToggleBtn.scrollIntoView({ block: "center" });
               } else {
                 worldToolTabs[0].focus({ preventScroll: true });
                 worldsCard.scrollIntoView({ block: "start" });
@@ -3373,6 +3560,56 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         }
       });
 
+      // On phones, start with just the current world so players and settings aren't pushed far down.
+      var worldsExpandBtn = document.getElementById("worlds-expand-btn");
+      var worldsExpanded = false;
+      function syncWorldsExpand(count, hasCurrent) {
+        var canCollapse = hasCurrent && count > 1;
+        worldsExpandBtn.hidden = !canCollapse;
+        worldsExpandBtn.textContent = worldsExpanded ? "Show only the current world" : "Show all " + count + " worlds";
+        worldsExpandBtn.setAttribute("aria-expanded", String(worldsExpanded));
+        worldsListEl.classList.toggle("collapsed", canCollapse && !worldsExpanded);
+      }
+      function expandWorlds() {
+        worldsExpanded = true;
+        if (worldData) renderWorlds(worldData);
+      }
+      worldsExpandBtn.addEventListener("click", function () {
+        worldsExpanded = !worldsExpanded;
+        if (worldData) renderWorlds(worldData);
+      });
+
+      var preparingDownload = false;
+      async function downloadWorld(w) {
+        preparingDownload = true;
+        worldsListEl.querySelectorAll(".world-download").forEach(function (b) { b.disabled = true; });
+        setInlineNotice(worldNotice, "ok", w.active ? "Saving and copying " + w.name + ". The download starts when it's ready, and you can keep playing." : "Preparing " + w.name + "…");
+        try {
+          var res = await fetch("/api/worlds/" + encodeURIComponent(w.name) + "/export", { method: "POST", headers: { Accept: "application/json" } });
+          var body = await res.json();
+          if (!res.ok) {
+            handleLockedResponse(res.status);
+            throw new Error(body.error || "HTTP " + res.status);
+          }
+          var link = document.createElement("a");
+          link.href = body.url;
+          link.download = "";
+          document.body.appendChild(link);
+          link.click();
+          link.remove();
+          setInlineNotice(worldNotice, "ok", "Downloading " + w.name + ". Check your browser's downloads for progress." +
+            (w.sizeBytes > MAX_UPLOAD_BYTES ? " This world may be too large to import back through the dashboard, which accepts up to " + MAX_UPLOAD_LABEL + "." : ""));
+        } catch (err) {
+          setInlineNotice(worldNotice, "err", "Could not download " + w.name + ": " + (err && err.message ? err.message : "network error"));
+        } finally {
+          preparingDownload = false;
+          var btn = Array.from(worldsListEl.querySelectorAll(".world-download"));
+          btn.forEach(function (b) { b.disabled = Boolean(pendingSwitch); });
+          var own = btn.find(function (b) { return b.dataset.world === w.name; });
+          if (own) own.focus({ preventScroll: true });
+        }
+      }
+
       function renderWorlds(data) {
         var worlds = data.worlds;
         var activeLevel = data.activeLevel;
@@ -3383,6 +3620,8 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           !worlds.some(function (w) { return w.name === selectedLevel; });
 
         var managing = !document.body.classList.contains("locked");
+        var activeRow = null;
+        var activeMatches = false;
         var groups = { match: [], older: [], unknown: [], newer: [] };
         // Preserve expanded sections on refresh, but reset them for a different version.
         var sameView = worldsListEl.dataset.version === versionChoice && worldsListEl.dataset.paused === String(data.noWorld);
@@ -3405,12 +3644,13 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           empty.className = "hint";
           empty.textContent = document.body.classList.contains("locked") ? "No saved worlds yet." : "Create a new world or import a .zip to get started.";
           worldsListEl.appendChild(empty);
+          syncWorldsExpand(0, false);
           return;
         }
 
         if (hasPendingNewWorld) {
           var pendingRow = document.createElement("div");
-          pendingRow.className = "world-row pending";
+          pendingRow.className = "world-row pending is-current";
           var pendingBody = document.createElement("div");
           pendingBody.className = "world-body";
           var pendingMeta = document.createElement("div");
@@ -3474,7 +3714,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           var sub = document.createElement("div");
           sub.className = "world-sub";
           var parts = [];
-          if (w.regionFiles) parts.push(String(w.regionFiles) + (w.regionFiles === 1 ? " region" : " regions"));
+          if (w.sizeBytes) parts.push(formatBytes(w.sizeBytes));
           if (w.hasNether) parts.push("Nether");
           if (w.hasEnd) parts.push("End");
           sub.textContent = parts.join(" • ");
@@ -3528,8 +3768,12 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               switchBtn.className = (relation === "older" || relation === "unknown" ? "warn-btn" : "switch-btn") + " admin-only";
               var verb = pause ? "Pause to upgrade" : relation === "older" ? "Upgrade" : relation === "unknown" ? "Review"
                 : data.noWorld ? "Start" : data.canRestart ? "Switch" : "Select";
-              switchBtn.textContent = pause ? verb : verb + " · " + resolvedVersion(target);
-              switchBtn.setAttribute("aria-label", verb + " " + w.name + " on Minecraft " + versionLabel(target));
+              // Only name the version when choosing this world would change it.
+              var nowOn = resolvedVersion(data.runningVersion || selectedVersionId);
+              var changesVersion = resolvedVersion(target) !== nowOn || relation === "older";
+              switchBtn.textContent = !pause && changesVersion ? verb + " · " + resolvedVersion(target) : verb;
+              switchBtn.setAttribute("aria-label", switchBtn.textContent + ": " + w.name);
+              
               switchBtn.disabled = Boolean(busy);
               switchBtn.addEventListener("click", function () {
                 var payload = pause ? { version: target, pauseForUpgrade: w.name } : {
@@ -3544,6 +3788,19 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
             if (info.textContent) meta.appendChild(info);
           }
 
+          if (!waiting) {
+            var dlBtn = document.createElement("button");
+            dlBtn.type = "button";
+            dlBtn.className = "world-download admin-only";
+            dlBtn.title = "Download .zip of " + w.name;
+            dlBtn.setAttribute("aria-label", dlBtn.title);
+            dlBtn.dataset.world = w.name;
+            dlBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>';
+            dlBtn.disabled = Boolean(preparingDownload || busy);
+            dlBtn.addEventListener("click", function () { downloadWorld(w); });
+            rowActions.appendChild(dlBtn);
+          }
+
           if (!w.active && !w.selected) {
             var delBtn = document.createElement("button");
             delBtn.type = "button";
@@ -3552,8 +3809,8 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
             delBtn.setAttribute("aria-label", delBtn.title);
             delBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7"/></svg>';
             delBtn.disabled = Boolean(busy);
-            delBtn.addEventListener("click", function () {
-              if (!window.confirm('Delete inactive world "' + w.name + '"? This cannot be undone.')) {
+            delBtn.addEventListener("click", async function () {
+              if (!(await askConfirm('Delete "' + w.name + '"?', "This permanently deletes the saved world and cannot be undone. Download a copy first if you might want it back.", "Delete world", "danger"))) {
                 return;
               }
               delBtn.disabled = true;
@@ -3578,18 +3835,31 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           }
 
           if (rowActions.childElementCount) body.appendChild(rowActions);
-          if (managing) groups[relation].push(row);
+          if (managing && w.active) {
+            activeRow = row;
+            activeMatches = relation === "match";
+          } else if (managing) groups[relation].push(row);
           else worldsListEl.appendChild(row);
+          if (w.active) row.classList.add("is-current");
         });
+        syncWorldsExpand(worlds.length, worlds.some(function (w) { return w.active; }));
 
         if (!managing) return;
+        // The current world leads the ready list, or gets its own heading when it doesn't match the picked version.
+        if (activeRow && activeMatches) groups.match.unshift(activeRow);
+        else if (activeRow) {
+          var currentHeading = document.createElement("h3");
+          currentHeading.className = "ready-worlds is-current";
+          currentHeading.textContent = "Current world";
+          worldsListEl.append(currentHeading, activeRow);
+        }
         if (groups.match.length) {
           var heading = document.createElement("h3");
           heading.className = "ready-worlds";
           heading.textContent = "Ready to play (" + groups.match.length + ")";
           worldsListEl.appendChild(heading);
           groups.match.forEach(function (row) { worldsListEl.appendChild(row); });
-        } else if (worlds.length && versionHint && versionChoice) {
+        } else if (worlds.length && versionHint && versionChoice && !activeMatches) {
           versionHint.textContent = "No exact matches. Use New world to start fresh on " + versionLabel(versionChoice) + ".";
         }
         function addGroup(relation, label) {
@@ -3696,8 +3966,29 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         });
       }
 
+      // Catch the wrong file before a long upload. Every .zip starts with the bytes "PK".
+      async function checkWorldFile(file) {
+        if (file.size > MAX_UPLOAD_BYTES) {
+          return "This file is " + formatBytes(file.size) + ". The maximum is " + MAX_UPLOAD_LABEL + ".";
+        }
+        try {
+          var head = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+          if (head[0] === 0x50 && head[1] === 0x4b) return "";
+        } catch (_err) {
+          return "This file could not be read. Choose it again.";
+        }
+        return "This isn't a .zip file. Zip your world folder first, then choose the .zip.";
+      }
+      async function reportWorldFile() {
+        var f = fileInput.files && fileInput.files[0];
+        if (!f) return;
+        var problem = await checkWorldFile(f);
+        if (fileInput.files[0] === f) setInlineNotice(worldNotice, "err", problem);
+      }
+
       if (fileInput) {
         fileInput.addEventListener("change", function () {
+          reportWorldFile();
           var f = fileInput.files && fileInput.files[0];
           if (f && nameInput && (nameAutoFilled || !nameInput.value.trim())) {
             nameInput.value = slugifyFilename(f.name);
@@ -3724,6 +4015,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           if (!files || !files.length) return;
           try {
             fileInput.files = files;
+            reportWorldFile();
           } catch (_ignore) {
             // Some browsers disallow assigning fileInput.files
           }
@@ -3759,6 +4051,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           showWorldPanel("import");
           try {
             fileInput.files = files;
+            reportWorldFile();
           } catch (_ignore) {
             // Some browsers disallow assigning fileInput.files
           }
@@ -3771,7 +4064,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       }
 
       if (importForm) {
-        importForm.addEventListener("submit", function (e) {
+        importForm.addEventListener("submit", async function (e) {
           e.preventDefault();
           if (uploading) return;
           var file = fileInput && fileInput.files && fileInput.files[0];
@@ -3788,6 +4081,13 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
 
           uploading = true;
           if (importBtn) importBtn.disabled = true;
+          var problem = await checkWorldFile(file);
+          if (problem) {
+            uploading = false;
+            importBtn.disabled = false;
+            setInlineNotice(worldNotice, "err", problem);
+            return;
+          }
           setInlineNotice(worldNotice, "", "");
           if (progressWrap) progressWrap.classList.add("visible");
           if (progressFill) progressFill.style.width = "0%";
@@ -3833,6 +4133,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
                 " files, " +
                 formatBytes(iw.extractedBytes);
               showWorldPanel("saved");
+              expandWorlds();
               chooseVersion("");
               setInlineNotice(worldNotice, "ok", 'Imported "' + iw.name + '" (' + details + ").");
               loadWorlds();
@@ -3853,14 +4154,20 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         });
       }
 
-      if (worldsRefreshBtn) {
-        worldsRefreshBtn.addEventListener("click", loadWorlds);
-      }
-
       syncHeroAddress();
       loadWorlds();
 
-      if (!EULA_ACCEPTED) return;
+      if (!EULA_ACCEPTED) {
+        setPageTitle("Setup needed");
+        // Accepting the EULA restarts this Pocket; load the full dashboard once it is back.
+        setInterval(function () {
+          fetch("/api/status", { headers: { Accept: "application/json" } })
+            .then(function (res) { return res.json(); })
+            .then(function (data) { if (data.setupRequired === false) window.location.reload(); })
+            .catch(function () {});
+        }, 5000);
+        return;
+      }
 
       var pollTimer = null;
       var inFlight = false;
@@ -3902,10 +4209,39 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         startupLogToggle.addEventListener("click", function () { setLogOpen(!logOpen); });
       }
 
+      var startFailed = false;
+      function setDown(down) {
+        document.body.classList.toggle("is-down", down);
+        syncHeroAddress();
+      }
+
+      function setStartingStatus() {
+        setDown(startFailed);
+        setServerStatus(startFailed ? "offline" : "starting", startFailed ? "Couldn't start" : "Starting");
+        setPageTitle(startFailed ? "Couldn't start" : "Starting");
+        if (startFailed) motdEl.textContent = "The server isn't running.";
+      }
+
+      function renderStartupError(s) {
+        var key = s.error ? s.error + "|" + Boolean(s.previousAttempt) : "";
+        if (startupError.dataset.key === key) return;
+        startupError.dataset.key = key;
+        startupError.textContent = "";
+        startupError.className = "inline-notice" + (s.error ? " visible " + (s.previousAttempt ? "warn" : "err") : "");
+        if (!s.error) return;
+        var hint = document.createElement("p");
+        hint.textContent = (s.previousAttempt ? "Trying again. The last start failed: " : "") + (s.errorHint || "");
+        var raw = document.createElement("code");
+        raw.textContent = s.error;
+        startupError.append(hint, raw);
+      }
+
       function renderStartup(s, online) {
         if (!startupCard) return;
         startupCard.hidden = Boolean(online);
         if (heroCard) heroCard.classList.toggle("is-starting", !online);
+        startFailed = Boolean(!online && s && s.failed);
+        if (heroCard) heroCard.classList.toggle("is-failed", startFailed);
         if (online) return;
         s = s || {};
         var phase = s.phase ? s.phase : "unknown";
@@ -3914,8 +4250,12 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         if (s.version && (phase === "downloading" || phase === "preparing" || phase === "starting")) {
           title += " " + s.version;
         }
+        if (startFailed) {
+          title = "The server couldn't start";
+          setStartingStatus();
+        }
         if (startupTitle) startupTitle.textContent = title;
-        if (startupStep) startupStep.textContent = idx >= 0 ? "Step " + (idx + 1) + " of " + PHASES.length : phase === "stopping" ? "Restarting" : "Waiting";
+        if (startupStep) startupStep.textContent = startFailed ? "Stopped" : idx >= 0 ? "Step " + (idx + 1) + " of " + PHASES.length : phase === "stopping" ? "Restarting" : "Waiting";
 
         if (startupSteps) {
           var items = startupSteps.querySelectorAll("li");
@@ -3929,7 +4269,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
             if (!fill) continue;
             var pct = current && typeof s.percent === "number" && (phase === "downloading" || phase === "world")
               ? Math.max(4, Math.min(100, s.percent)) : null;
-            fill.classList.toggle("indeterminate", current && pct === null);
+            fill.classList.toggle("indeterminate", current && pct === null && !startFailed);
             fill.style.width = pct === null ? "" : pct + "%";
           }
         }
@@ -3949,7 +4289,11 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         // Unlocked viewers get the raw console tail, so show its latest line when there's no friendlier summary.
         var usingLine = !detail && lines.length > 0;
         if (usingLine) detail = lines[lines.length - 1];
-        if (!usingLine && s.updatedAt) {
+        if (startFailed) {
+          detail = "";
+          usingLine = false;
+        }
+        if (!usingLine && !startFailed && s.updatedAt) {
           var ago = Math.max(0, Math.round((Date.now() - new Date(s.updatedAt).getTime()) / 1000));
           detail += (detail ? " · " : "") + "last update " + (ago < 5 ? "just now" : ago + "s ago");
         }
@@ -3957,7 +4301,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           startupDetail.textContent = detail;
           startupDetail.classList.toggle("log-line", usingLine);
         }
-        setInlineNotice(startupError, s.error ? "err" : "", s.error ? "Problem: " + s.error : "");
+        renderStartupError(s);
 
         if (startupLog) {
           startupLog.textContent = lines.join(String.fromCharCode(10));
@@ -4013,6 +4357,10 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
 
       function renderChipList(container, names, kind, emptyText) {
         if (!container) return;
+        // Rebuilding on every poll would drop keyboard focus, so only do it when the names change.
+        var signature = JSON.stringify(names || []);
+        if (container.dataset.names === signature) return;
+        container.dataset.names = signature;
         container.textContent = "";
         if (!Array.isArray(names) || names.length === 0) {
           var empty = document.createElement("span");
@@ -4040,6 +4388,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
 
       function syncAccessLists(access) {
         if (!access) return;
+        lastAccess = access;
         if (Array.isArray(access.whitelist)) {
           renderChipList(whitelistChips, access.whitelist, "whitelist", "No whitelisted players yet.");
         }
@@ -4052,7 +4401,6 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         if (!cfg) return;
         if (cfg.mode) {
           lastModeVal = cfg.mode;
-          if (settingsModeValue) settingsModeValue.textContent = cfg.mode;
           if (settingsModeSelect && !settingsModeSelect.disabled) settingsModeSelect.value = cfg.mode;
           if (settingsMode) {
             if (cfg.modeOverridden && cfg.defaultMode) {
@@ -4064,7 +4412,6 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         }
         if (cfg.difficulty) {
           lastDifficultyVal = cfg.difficulty;
-          if (settingsDifficultyValue) settingsDifficultyValue.textContent = cfg.difficulty;
           if (settingsDifficultySelect && !settingsDifficultySelect.disabled) settingsDifficultySelect.value = cfg.difficulty;
           if (settingsDifficulty) {
             if (cfg.difficultyOverridden && cfg.defaultDifficulty) {
@@ -4077,22 +4424,8 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         if (settingsMaxPlayers && cfg.maxPlayers != null) {
           settingsMaxPlayers.textContent = String(cfg.maxPlayers);
         }
-        if (settingsOps && typeof cfg.opsCount === "number") {
-          settingsOps.textContent = cfg.opsCount > 0 ? cfg.opsCount + " configured" : "None";
-        }
         var wlCount = typeof cfg.whitelistCount === "number" ? cfg.whitelistCount : 0;
         var wlEnabled = typeof cfg.whitelistEnabled === "boolean" ? cfg.whitelistEnabled : wlCount > 0;
-        var wlRisky = !wlEnabled && Boolean(cfg.playitConfigured);
-        if (settingsWhitelist) {
-          var wlLabel = wlEnabled ? "On (" + wlCount + ")" : "Off";
-          settingsWhitelist.textContent = wlLabel + (wlRisky ? " ⚠" : "");
-          settingsWhitelist.classList.toggle("warn", wlRisky);
-          if (wlRisky) {
-            settingsWhitelist.title = "Public access is unrestricted when the tunnel is enabled";
-          } else {
-            settingsWhitelist.removeAttribute("title");
-          }
-        }
         if (whitelistToggleBtn && !whitelistToggleBtn.disabled) {
           whitelistToggleBtn.setAttribute("data-enabled", wlEnabled ? "true" : "false");
           whitelistToggleBtn.setAttribute("aria-pressed", wlEnabled ? "true" : "false");
@@ -4108,8 +4441,9 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
             if (wlEnabled) {
               tunnelWhitelistText.textContent = "Whitelist enabled (" + wlCount + " player" + (wlCount === 1 ? "" : "s") + ")";
             } else {
-              tunnelWhitelistText.innerHTML = "Set <strong>WHITELIST</strong> before sharing publicly.";
+              tunnelWhitelistText.textContent = "Anyone with the public address can join.";
             }
+            tunnelWhitelistBtn.hidden = wlEnabled;
           }
         }
       }
@@ -4158,9 +4492,10 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         });
       }
 
-      function sendAccessUpdate(payload, busyEls, onSuccess) {
+      function sendAccessUpdate(payload, busyEls, onSuccess, noticeEl, onError) {
+        var notice = noticeEl || accessNotice;
         (busyEls || []).forEach(function (el) { if (el) el.disabled = true; });
-        setInlineNotice(settingsNotice, "", "");
+        setInlineNotice(notice, "", "");
         fetch("/api/access", {
           method: "POST",
           headers: { "Content-Type": "application/json", Accept: "application/json" },
@@ -4181,23 +4516,81 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
             if (body.access) syncAccessLists(body.access);
             if (body.presence) {
               lastPresence = body.presence;
+              if (payload.action === "whitelist-add") addingPlayer = "";
               if (lastStatusMc && lastStatusMc.online) {
                 renderPlayers(lastStatusMc.playerSample, lastStatusMc.playersOnline, lastStatusMc.playersMax, lastPresence);
               }
             }
+            if (body.message) setInlineNotice(notice, "ok", body.message);
             if (onSuccess) onSuccess(body);
-            if (body.message) setInlineNotice(settingsNotice, "ok", body.message);
           })
           .catch(function (err) {
             (busyEls || []).forEach(function (el) { if (el) el.disabled = false; });
-            setInlineNotice(settingsNotice, "err", err && err.message ? err.message : "Could not update access list.");
+            if (onError) onError();
+            setInlineNotice(notice, "err", err && err.message ? err.message : "Could not update access list.");
           });
       }
 
       if (whitelistToggleBtn) {
         whitelistToggleBtn.addEventListener("click", function () {
           var currentlyOn = whitelistToggleBtn.getAttribute("data-enabled") === "true";
-          sendAccessUpdate({ action: "whitelist-toggle", enabled: !currentlyOn }, [whitelistToggleBtn]);
+          if (currentlyOn) sendAccessUpdate({ action: "whitelist-toggle", enabled: false }, [whitelistToggleBtn]);
+          else enableWhitelist(whitelistToggleBtn, accessNotice);
+        });
+      }
+
+      // Say who would be shut out before turning the whitelist on. Operators can always join.
+      async function enableWhitelist(btn, notice) {
+        var names = (lastAccess && lastAccess.whitelist) || [];
+        var allowed = names.concat((lastAccess && lastAccess.ops) || []).map(function (n) { return n.toLowerCase(); });
+        var online = lastStatusMc && lastStatusMc.online && Array.isArray(lastStatusMc.playerSample) ? lastStatusMc.playerSample : [];
+        var left = online.map(function (p) { return typeof p === "string" ? p : p.name; }).filter(function (n) {
+          return n && allowed.indexOf(n.toLowerCase()) === -1;
+        });
+        var text = !names.length ? "The whitelist is empty, so only operators could join. Add players under Player access first if you want others to play."
+          : "";
+        var addable = left.filter(function (n) { return /^[A-Za-z0-9_]{1,16}$/.test(n); });
+        var unseen = lastStatusMc && lastStatusMc.online ? lastStatusMc.playersOnline - online.length : 0;
+        if (left.length) {
+          text = "Online now but not on the list: " + left.join(", ") + ". Without being added, they won't be able to join again.";
+          if (unseen > 0) text += " " + unseen + " more online " + (unseen === 1 ? "player isn't" : "players aren't") + " shown here.";
+        }
+        var choice = text ? await askConfirm("Turn on the whitelist?", text,
+          addable.length ? (addable.length === 1 ? "Add them and turn on" : "Add all " + addable.length + " and turn on") : "Turn on whitelist",
+          addable.length ? "primary" : "warn-btn", addable.length ? "Turn on without them" : "") : "ok";
+        if (!choice) return;
+        if (choice === "ok" && addable.length) {
+          btn.disabled = true;
+          try {
+            for (var i = 0; i < addable.length; i++) {
+              var res = await fetch("/api/access", {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Accept: "application/json" },
+                body: JSON.stringify({ action: "whitelist-add", player: addable[i] })
+              });
+              var body = await res.json();
+              if (res.status === 401) handleLockedResponse(401, "whitelist");
+              if (!res.ok) throw new Error("Could not add " + addable[i] + ", so the whitelist is still off. " + (body.error || ""));
+              syncAccessLists(body.access);
+            }
+          } catch (err) {
+            btn.disabled = false;
+            setInlineNotice(notice, "err", err && err.message ? err.message : "Could not update the whitelist.");
+            return;
+          }
+        }
+        sendAccessUpdate({ action: "whitelist-toggle", enabled: true }, [btn], function () {
+          if (notice !== accessNotice) tunnelToggleBtn.focus({ preventScroll: true });
+          else btn.focus({ preventScroll: true });
+        }, notice);
+      }
+      if (tunnelWhitelistBtn) {
+        tunnelWhitelistBtn.addEventListener("click", function () {
+          if (document.body.classList.contains("locked")) {
+            flashLock("Enter the dashboard password to turn on the whitelist.", "whitelist");
+            return;
+          }
+          enableWhitelist(tunnelWhitelistBtn, tunnelNotice);
         });
       }
 
@@ -4207,7 +4600,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           e.preventDefault();
           var name = input.value.trim();
           if (!/^[A-Za-z0-9_]{1,16}$/.test(name)) {
-            setInlineNotice(settingsNotice, "err", "Enter a valid Minecraft username (1–16 letters, numbers, or underscores).");
+            setInlineNotice(accessNotice, "err", "Enter a valid Minecraft username (1–16 letters, numbers, or underscores).");
             input.focus();
             return;
           }
@@ -4227,7 +4620,20 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           if (!btn) return;
           var player = btn.getAttribute("data-player") || "";
           if (!player) return;
-          sendAccessUpdate({ action: action, player: player }, [btn]);
+          var addInput = action === "op-remove" ? opsAddInput : whitelistAddInput;
+          sendAccessUpdate({ action: action, player: player }, [btn], function () {
+            var undo = document.createElement("button");
+            undo.type = "button";
+            undo.textContent = "Undo";
+            undo.setAttribute("aria-label", "Undo: add " + player + " back");
+            undo.addEventListener("click", function () {
+              sendAccessUpdate({ action: action.replace("remove", "add"), player: player }, [undo], function () {
+                addInput.focus({ preventScroll: true });
+              });
+            });
+            accessNotice.appendChild(undo);
+            undo.focus();
+          });
         });
       }
       bindChipRemove(whitelistChips, "whitelist-remove");
@@ -4255,6 +4661,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
             lastPresence = data.presence || null;
             lastCheckedAt = Date.now();
             if (refreshBtn) refreshBtn.classList.remove("stale");
+            heroCard.classList.remove("is-stale");
             updateCheckedLabel();
 
             var changed = vState && worldData && (
@@ -4262,6 +4669,8 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               vState.runningLevel !== worldData.activeLevel || vState.running !== worldData.runningVersion ||
               (!vState.noWorld && vState.selectedLevel !== worldData.selectedLevel)
             );
+            // Recover by itself if the worlds list failed to load earlier.
+            if (!worldData) loadWorlds();
             if (vState && !pendingSwitch) syncServerSelection(vState);
             if (mc.online && !(vState && vState.noWorld)) {
               var wasOffline = lastOnline === false || lastOnline === null;
@@ -4287,25 +4696,30 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
                 renderStartup(null, true);
               }
               setServerStatus(pendingSwitch ? "starting" : "online", pendingSwitch ? "Restarting" : "Online");
-              motdEl.textContent = mc.motd || "Minecraft server is online and accepting connections.";
+              setDown(false);
+              var secondLine = applyServerName(mc.motd);
+              setPageTitle(pendingSwitch ? "Restarting" : mc.playersOnline + " online");
+              if (!pendingSwitch) motdEl.textContent = secondLine || (serverName ? "Minecraft Java Server" : "Online and ready to join.");
               if (playersStat) playersStat.textContent = String(mc.playersOnline) + " / " + String(mc.playersMax);
               if (versionStat && mc.version) versionStat.textContent = mc.version;
               if (latencyStat) latencyStat.textContent = typeof mc.latencyMs === "number" ? mc.latencyMs + " ms" : "—";
               if (mc.favicon) iconEl.src = mc.favicon;
               renderPlayers(mc.playerSample, mc.playersOnline, mc.playersMax, lastPresence);
             } else if (vState && vState.noWorld) {
+              setDown(true);
               var wasRunningBefore = lastOnline !== false;
               lastOnline = false;
               pendingSwitch = null;
               fastUntil = 0;
               if (startupCard) renderStartup(null, true);
-              setServerStatus("warn", vState.runningLevel ? "Stopping" : "Select a World");
+              setServerStatus("warn", vState.runningLevel ? "Stopping" : "Select a world");
+              setPageTitle(vState.runningLevel ? "Stopping" : "Select a world");
               motdEl.textContent = vState.runningLevel ? "Waiting for " + vState.runningLevel + " to stop."
                 : "Paused on Minecraft " + versionLabel(selectedId) + ".";
               if (versionStat) versionStat.textContent = "—";
               if (playersStat) playersStat.textContent = "0 / " + String((data.config && data.config.maxPlayers) || "—");
               if (latencyStat) latencyStat.textContent = "—";
-              renderPlayersOffline("Select or create a compatible world in Worlds & Versions to start the server.", data.config && data.config.maxPlayers);
+              renderPlayersOffline(document.body.classList.contains("locked") ? "The server is paused." : "Select or create a compatible world in Worlds & versions to start the server.", data.config && data.config.maxPlayers);
               if (wasRunningBefore || changed) {
                 if (changed && !vState.runningLevel) setInlineNotice(worldNotice, "", "");
                 loadWorlds();
@@ -4314,21 +4728,27 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               lastOnline = false;
               if (pendingSwitch) pendingSwitch.sawOffline = true;
               if (changed) loadWorlds();
-              setServerStatus("starting", "Starting");
               motdEl.textContent = pendingSwitch ? "Loading " + pendingSwitch.level + " on Minecraft " + versionLabel(pendingSwitch.id) + "…"
-                : "Starting Minecraft server — first launch downloads the JAR and generates the world (~30–90 s).";
+                : worldData && !worldData.hasWorlds
+                  ? "The first start downloads Minecraft and creates your world, usually in 30–90 seconds."
+                  : "The server is starting.";
+              setStartingStatus();
               if (versionStat) versionStat.textContent = "—";
               if (playersStat) playersStat.textContent = "0 / " + String((data.config && data.config.maxPlayers) || "—");
               if (latencyStat) latencyStat.textContent = "—";
-              renderPlayersOffline("Players will appear here once the server finishes starting.", data.config && data.config.maxPlayers);
+              renderPlayersOffline(startFailed ? "Players will appear here once the server is running." : "Players will appear here once the server finishes starting.", data.config && data.config.maxPlayers);
             }
           })
-          .catch(function (err) {
+          .catch(function () {
             setServerStatus("offline", "Unreachable");
             if (refreshBtn) refreshBtn.classList.add("stale");
-            if (checkedStat) checkedStat.textContent = "Can't reach the dashboard · retry";
+            if (checkedStat) checkedStat.textContent = "Retry now";
+            heroCard.classList.add("is-stale");
+            setDown(true);
+            [playersStat, versionStat, latencyStat].forEach(function (el) { if (el) el.textContent = "—"; });
+            setPageTitle("Unreachable");
             renderPlayersOffline("Player status unavailable.");
-            showError("Unable to fetch server status: " + (err && err.message ? err.message : "network error"));
+            showError("Can't reach the dashboard. Retrying.");
           })
           .finally(function () {
             inFlight = false;
@@ -4342,7 +4762,10 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       }
       setInterval(updateCheckedLabel, 5000);
 
-      if (refreshBtn) refreshBtn.addEventListener("click", tick);
+      if (refreshBtn) refreshBtn.addEventListener("click", function () {
+        tick();
+        loadWorlds();
+      });
       tick();
       window.addEventListener("beforeunload", function () {
         if (pollTimer) clearTimeout(pollTimer);
@@ -4515,6 +4938,90 @@ function createApp(options = {}) {
     return { restarting, message };
   }
 
+  // Downloads: a world is prepared first (so errors are reported in the page), then fetched once by token.
+  const exportsRoot = path.join(dataDir, ".world-exports");
+  const pendingExports = new Map();
+  let snapshotInProgress = false;
+  const rcon = (command, timeoutMs) =>
+    sendRcon({ host: rconHost, port: rconPort, password: rconPassword, command, ...(timeoutMs ? { timeoutMs } : {}) });
+
+  async function resumeSaving() {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        await rcon("save-on");
+        return true;
+      } catch (_err) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+      }
+    }
+    return false;
+  }
+
+  // If this service stopped mid-snapshot, remove the leftovers and make sure Minecraft is saving again.
+  async function recoverExports() {
+    try {
+      await fs.promises.access(exportsRoot);
+    } catch (_err) {
+      return;
+    }
+    if (config.eulaAccepted && rconPassword) await resumeSaving();
+    await fs.promises.rm(exportsRoot, { recursive: true, force: true }).catch(() => {});
+  }
+
+  async function dropExport(token) {
+    const item = pendingExports.get(token);
+    if (!item) return;
+    pendingExports.delete(token);
+    clearTimeout(item.timer);
+    if (item.snapshot) {
+      await fs.promises.rm(item.dir, { recursive: true, force: true }).catch(() => {});
+      await fs.promises.rmdir(exportsRoot).catch(() => {});
+    }
+  }
+
+  async function prepareExport(rawName) {
+    const name = validateWorldName(rawName);
+    const source = path.join(dataDir, name);
+    const level = await fs.promises.lstat(path.join(source, "level.dat")).catch(() => null);
+    if (!level || !level.isFile()) throw new WorldImportError(404, `World "${name}" was not found.`);
+    const token = crypto.randomBytes(24).toString("hex");
+    const state = await getVersionState();
+    let dir = source;
+    let snapshot = false;
+    if (name === state.runningLevel && !state.noWorld && config.eulaAccepted && rconPassword) {
+      if (snapshotInProgress) throw new WorldImportError(409, "Another download is being prepared. Try again in a moment.");
+      snapshotInProgress = true;
+      dir = path.join(exportsRoot, token);
+      snapshot = true;
+      let paused = false;
+      try {
+        // Pause saving only while copying, so the zip never mixes old and new chunks.
+        await fs.promises.mkdir(exportsRoot, { recursive: true });
+        paused = await rcon("save-off").then(() => true, () => false);
+        if (paused) await rcon("save-all flush", 60000).catch(() => {});
+        await fs.promises.cp(source, dir, {
+          recursive: true,
+          filter: (src) => path.basename(src) !== "session.lock",
+        });
+      } catch (err) {
+        await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
+        if (err && err.code === "ENOSPC") {
+          throw new WorldImportError(507, "There isn't enough free disk space to prepare this download.");
+        }
+        throw err;
+      } finally {
+        if (paused && !(await resumeSaving())) {
+          console.error("Could not turn saving back on after preparing a download. Restart the Minecraft server.");
+        }
+        snapshotInProgress = false;
+      }
+    }
+    const timer = setTimeout(() => { dropExport(token).catch(() => {}); }, 5 * 60 * 1000);
+    timer.unref();
+    pendingExports.set(token, { name, dir, snapshot, timer });
+    return token;
+  }
+
   async function readLogTail(filePath) {
     try {
       const handle = await fs.promises.open(filePath, "r");
@@ -4555,19 +5062,21 @@ function createApp(options = {}) {
     const parsed = parseStartupLog(current.text);
     let error = parsed.error;
     let lines = parsed.lines;
+    let previousAttempt = false;
     if (parsed.phase !== "online" && !error) {
       const prev = await readLogTail(prevStartupLogFile);
       if (prev) {
         const prevParsed = parseStartupLog(prev.text);
         if (prevParsed.error) {
           error = prevParsed.error;
+          previousAttempt = true;
           if (lines.length <= 2 && prevParsed.lines.length > 0) {
             lines = prevParsed.lines;
           }
         }
       }
     }
-    return { ...parsed, error, updatedAt: current.updatedAt, lines: includeLines ? lines.slice(-8) : [] };
+    return { ...parsed, error, errorHint: explainStartupError(error), previousAttempt, updatedAt: current.updatedAt, lines: includeLines ? lines.slice(-8) : [] };
   }
 
   async function readTrimmed(file) {
@@ -4870,6 +5379,7 @@ function createApp(options = {}) {
       mode,
       difficulty,
       maxPlayers,
+      motd: (props && props.motd) || "",
       opsCount,
       whitelistCount,
       whitelistEnabled,
@@ -4891,6 +5401,7 @@ function createApp(options = {}) {
       ...config,
       mode: live.mode,
       difficulty: live.difficulty,
+      motd: (minecraft && minecraft.online && minecraft.motd) || live.motd,
       maxPlayers: liveMax || live.maxPlayers,
       opsCount: live.opsCount,
       whitelistCount: live.whitelistCount,
@@ -5076,7 +5587,7 @@ function createApp(options = {}) {
         return;
       }
       if (!password || !sessionAuth.check(password)) {
-        sendJson(401, { error: "Wrong password." });
+        sendJson(401, { error: "Wrong password. Find it in Pockets under Runtime variables, DASHBOARD_PASSWORD." });
         return;
       }
       sendJson(
@@ -5563,10 +6074,14 @@ function createApp(options = {}) {
     if (pathname === "/api/worlds") {
       if (method === "GET" || method === "HEAD") {
         const versionState = await getVersionState();
-        const worldsInfo = await listWorlds(dataDir, versionState.runningLevel, versionState.selectedLevel);
+        const worldsInfo = await listWorlds(dataDir, versionState.runningLevel, versionState.selectedLevel, { includeSize: true });
         const serverVersion = getEffectiveServerVersion(versionState);
+        const decorated = worldsInfo.worlds.map((w) => decorateWorldVersion(w, versionState, worldsInfo.worlds));
+        // Visitors only see the world being played; the full library needs the password.
+        const visible = sessionAuth.isUnlocked(req) ? decorated : decorated.filter((w) => w.active);
         sendJson(200, {
           ok: true,
+          hasWorlds: decorated.length > 0,
           canRestart: versionState.canRestart,
           selectedVersion: versionState.selectedVersion,
           selectedVersionId: versionState.selected,
@@ -5577,7 +6092,7 @@ function createApp(options = {}) {
           noWorldReason: versionState.noWorldReason,
           serverVersion,
           ...worldsInfo,
-          worlds: worldsInfo.worlds.map((w) => decorateWorldVersion(w, versionState, worldsInfo.worlds)),
+          worlds: visible,
         });
         return;
       }
@@ -5947,6 +6462,64 @@ function createApp(options = {}) {
       return;
     }
 
+    const exportMatch = pathname.match(/^\/api\/worlds\/([^/]+)\/export$/);
+    if (exportMatch) {
+      if (method !== "POST") {
+        req.resume();
+        sendJson(405, { error: "Method Not Allowed" });
+        return;
+      }
+      if (!isSameOriginWrite(req)) {
+        req.resume();
+        sendJson(403, { error: "Cross-origin requests are not allowed." });
+        return;
+      }
+      if (!requireUnlocked()) return;
+      req.resume();
+      try {
+        const token = await prepareExport(decodeURIComponent(exportMatch[1]));
+        sendJson(200, { ok: true, url: `/api/exports/${token}` });
+      } catch (err) {
+        const known = err instanceof WorldImportError;
+        sendJson(known ? err.statusCode : err instanceof URIError ? 400 : 500, {
+          error: known ? err.message : "Could not prepare this download.",
+        });
+      }
+      return;
+    }
+
+    if (pathname.startsWith("/api/exports/")) {
+      if (method !== "GET") {
+        req.resume();
+        sendJson(405, { error: "Method Not Allowed" });
+        return;
+      }
+      if (!requireUnlocked()) return;
+      const token = pathname.slice("/api/exports/".length);
+      const item = pendingExports.get(token);
+      if (!item || item.started) {
+        sendJson(404, { error: "This download has expired. Start it again from the dashboard." });
+        return;
+      }
+      item.started = true;
+      clearTimeout(item.timer);
+      res.writeHead(200, {
+        "Content-Type": "application/zip",
+        "Content-Disposition": `attachment; filename="${item.name}-${new Date().toISOString().slice(0, 10)}.zip"`,
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+      });
+      try {
+        await pipeline(Readable.from(zipDirectory(item.dir, item.name), { objectMode: false }), res);
+      } catch (_err) {
+        // The browser went away or a file vanished: cut the connection so the download shows as failed, not complete.
+        res.destroy();
+      } finally {
+        await dropExport(token);
+      }
+      return;
+    }
+
     if (pathname.startsWith("/api/worlds/") && pathname !== "/api/worlds/") {
       if (method !== "DELETE") {
         sendCompressed(req, res, 405, "application/json; charset=utf-8", JSON.stringify({ error: "Method Not Allowed" }));
@@ -5973,6 +6546,9 @@ function createApp(options = {}) {
       }
 
       try {
+        if ([...pendingExports.values()].some((item) => item.name === rawName && item.started)) {
+          throw new WorldImportError(409, `"${rawName}" is being downloaded. Try again when the download finishes.`);
+        }
         const { active, protectedSet } = await getProtectedLevels();
         if (protectedSet.has(rawName) && rawName !== active) {
           throw new WorldImportError(409, `"${rawName}" is queued for the next start. Switch to another world first.`);
@@ -6036,6 +6612,16 @@ function createApp(options = {}) {
         "X-Content-Type-Options": "nosniff",
       });
       res.end(method === "HEAD" ? undefined : png);
+      return;
+    }
+
+    if (pathname === "/brand/jetbrains-mono.woff2") {
+      res.writeHead(200, {
+        "Content-Type": "font/woff2",
+        "Content-Length": MONO_FONT.length,
+        "Cache-Control": "public, max-age=604800",
+      });
+      res.end(method === "HEAD" ? undefined : MONO_FONT);
       return;
     }
 
@@ -6112,6 +6698,7 @@ function createApp(options = {}) {
         effectiveVersion: getEffectiveServerVersion(versionState),
         playitPaused,
         lanAddress,
+        maxUploadBytes,
         access: unlocked ? { ops: liveSettings.opsList, whitelist: liveSettings.whitelistList } : null,
       });
       sendCompressed(req, res, 200, "text/html; charset=utf-8", html);
@@ -6226,6 +6813,7 @@ function createApp(options = {}) {
     });
 
     const addr = muxServer.address();
+    recoverExports().catch(() => {});
     await loadLastSeen();
     if (config.eulaAccepted && presenceIntervalMs > 0) {
       // Keep session times and "last seen" accurate even when nobody has the dashboard open.
@@ -6243,6 +6831,7 @@ function createApp(options = {}) {
   async function stop() {
     if (presenceTimer) clearInterval(presenceTimer);
     presenceTimer = null;
+    for (const token of [...pendingExports.keys()]) await dropExport(token);
     for (const sock of activeSockets) {
       sock.destroy();
     }

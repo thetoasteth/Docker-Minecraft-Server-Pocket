@@ -56,3 +56,14 @@
 - Reflect live in-game difficulty, game mode, operator, and whitelist changes in the dashboard
 - Add unlocked dashboard controls for difficulty, game mode, whitelist, and operators
 - Prepare v1.0.0 release with MIT license for Pockets Hub
+- Show when the server can't start, with a suggested fix, instead of leaving it as Starting
+- Confirm before pausing public access, deleting worlds or shutting out players, and add undo for removed operators
+- Detect blocked sign-in inside embedded frames and explain where to find the dashboard password
+- Shorten first-run setup to three steps and keep the current world visible at the top
+- Improve phone layout, tap targets, keyboard focus and dashboard wording
+- Download any world as a .zip, including the one being played
+- Add online players to the whitelist with one click
+- Show visitors only status, joining and online players, and title the dashboard with the server's own name
+- Animate the empty-server campfire with a calm pixel flame
+- Balance the dashboard with server settings beside worlds and a separate Player access card
+- Release v1.1.0

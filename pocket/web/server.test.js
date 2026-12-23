@@ -328,6 +328,9 @@ test("world importer extracts nested Java worlds, skips junk, and enforces safet
     assert.equal(listed.worlds[1].name, "castle-world");
     assert.equal(listed.worlds[1].hasNether, true);
     assert.equal(listed.worlds[1].regionFiles, 1);
+    assert.equal(listed.worlds[1].sizeBytes, null);
+    const sized = await listWorlds(dataDir, "world", "world", { includeSize: true });
+    assert.equal(sized.worlds.find((w) => w.name === "world").sizeBytes, "active-world".length);
 
     // Reject Bedrock world archives with guidance
     const bedrockZipPath = path.join(tmpDir, "bedrock.zip");
@@ -441,9 +444,10 @@ test("initial startup UI shows EULA setup and playit.gg instructions before vari
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
     assert.match(html, /\/brand\/pockets-edition-dark\.svg/);
-    assert.match(html, /Complete setup in Pockets Runtime variables/);
+    assert.match(html, /Accept the Minecraft EULA to start/);
+    assert.match(html, /<body class="locked setup show-lock">/);
     assert.match(html, /Invite friends outside your network with playit\.gg/);
-    assert.match(html, /Local Only/);
+    assert.match(html, /Local only/);
     assert.match(html, /aria-label="Copy local address"/);
     assert.doesNotMatch(html, /id="copy-playit-btn"/);
     assert.match(html, /PLAYIT_SECRET_KEY/);
@@ -479,7 +483,7 @@ test("Join Server pairs each address with its own copy button and handles a miss
   assert.ok(joinCard, "Both join addresses should be grouped in one card");
   assert.match(joinCard[1], /id="server-address"[^>]*>localhost:18806<\/div>\s*<button id="copy-btn"[^>]*aria-label="Copy local address"/);
   assert.match(joinCard[1], /id="playit-address"[^>]*>friends\.joinmc\.link<\/div>\s*<button id="copy-playit-btn"[^>]*aria-label="Copy public address"/);
-  assert.match(joinCard[1], /WHITELIST[\s\S]*before sharing publicly/);
+  assert.match(joinCard[1], /Anyone with the public address can join[\s\S]*Turn on whitelist/);
   // Addresses sit behind one segmented control, defaulting to the public tunnel when it's available.
   assert.match(joinCard[1], /data-addr-tab="public" aria-controls="addr-panel-public" aria-selected="true"/);
   assert.match(joinCard[1], /data-addr-tab="local" aria-controls="addr-panel-local" aria-selected="false"/);
@@ -495,14 +499,13 @@ test("Join Server pairs each address with its own copy button and handles a miss
   assert.match(bothHero, /id="hero-lan">[\s\S]*?id="hero-lan-address">192\.168\.1\.42:18806<\/span>/);
   const pausedHero = renderDashboardHtml({ ...config, playitAddress: "friends.joinmc.link" }, host, { playitPaused: true });
   assert.match(pausedHero, /id="hero-address">localhost:18806<\/span>/);
-  assert.match(renderDashboardHtml({ ...config, playitAddress: "friends.joinmc.link" }, host), /<td class="warn"[^>]*>Off ⚠<\/td>/);
 
   const detectedHtml = renderDashboardHtml(
     { eulaAccepted: true, version: "latest", versionOptions: ["latest", "1.21.5"] },
     host,
     { effectiveVersion: "26.4.1", lanAddress: "192.168.1.42:18806" }
   );
-  assert.match(detectedHtml, /Create New World on <span id="new-world-version">26\.4\.1<\/span>/);
+  assert.match(detectedHtml, /Create new world on <span id="new-world-version">26\.4\.1<\/span>/);
   assert.match(detectedHtml, /This device/);
   assert.match(detectedHtml, /Home network · LAN/);
   assert.match(detectedHtml, /id="lan-address"[^>]*>192\.168\.1\.42:18806<\/div>/);
@@ -531,8 +534,8 @@ test("dashboard prioritises joining when locked and managing worlds when unlocke
     const grid = html.slice(html.indexOf('<div class="dashboard-grid">'), html.indexOf('<footer'));
     const cards = Array.from(grid.matchAll(/<section [^>]*id="([^"]+)"/g), (m) => m[1]);
     assert.deepEqual(cards, unlocked
-      ? ["worlds-card", "join-card", "players-card", "server-settings-card"]
-      : ["join-card", "worlds-card", "players-card", "server-settings-card"]);
+      ? ["worlds-card", "server-settings-card", "players-card", "join-card", "access-card"]
+      : ["join-card", "worlds-card", "server-settings-card", "players-card", "access-card"]);
     // The local tab can double as the LAN tab, but the header should still show both addresses.
     assert.match(html, /data-local-kind="lan"/);
     assert.match(html, /id="hero-lan">[\s\S]*id="hero-lan-address">192\.168\.1\.42:18806/);
@@ -675,27 +678,25 @@ test("configured server shows playit tunnel info, live status, and multiplexes M
     const html = await htmlRes.text();
     assert.match(html, /Minecraft Java Server/);
     const settings = html.match(/<table class="settings-table"[^>]*>([\s\S]*?)<\/table>/)[1];
-    assert.equal((settings.match(/<th scope="row">/g) || []).length, 9);
+    assert.equal((settings.match(/<th scope="row">/g) || []).length, 5);
     assert.match(settings, /Server type<\/th><td>PAPER<\/td>/);
-    assert.match(settings, /id="settings-version">1\.21\.4<\/td>/);
-    assert.match(settings, /id="settings-level">world<\/td>/);
     assert.doesNotMatch(html, /setting-chip/);
-    assert.match(html, /Tunnel Enabled/);
+    assert.match(html, /Public access on/);
     assert.match(html, /friends\.joinmc\.link/);
     assert.match(html, /Whitelist enabled \(2 players\)/);
     assert.match(html, /id="players-card"/);
-    assert.match(html, /Who&#39;s Online/);
+    assert.match(html, /Who&#39;s online/);
     assert.match(html, /<svg class="campfire"/);
-    assert.doesNotMatch(html, /Complete setup in Pockets Runtime variables/);
+    assert.doesNotMatch(html, /Accept the Minecraft EULA to start/);
     assert.doesNotMatch(html, /super-secret-agent-key-never-leak/);
-    assert.match(html, /Worlds &amp; Versions/);
+    assert.match(html, /Worlds &amp; versions/);
     assert.match(html, /id="world-create-form"/);
     assert.match(html, /id="switch-dialog"/);
     assert.match(html, /id="upgrade-backup-check"/);
     assert.match(html, /id="new-world-version-select"/);
-    assert.match(html, /Create New World on <span id="new-world-version">1\.21\.4<\/span>/);
+    assert.match(html, /Create new world on <span id="new-world-version">1\.21\.4<\/span>/);
     assert.match(html, /id="tunnel-toggle-btn"/);
-    assert.match(html, /Pause Tunnel/);
+    assert.match(html, /id="tunnel-toggle-btn"[^>]*aria-label="Pause public access">Pause</);
     assert.match(html, /id="new-world-name"/);
     assert.match(html, /id="new-world-type"/);
     assert.match(html, /id="new-world-seed"/);
@@ -772,7 +773,7 @@ test("configured server shows playit tunnel info, live status, and multiplexes M
       { name: "KidWorld/region/r.0.0.mca", data: "kid-region", deflate: true },
     ]);
     // Changes require the dashboard password; status stays public.
-    assert.match(html, /Unlock to manage worlds, versions and sharing/);
+    assert.match(html, /Unlock to manage this server/);
     assert.match(html, /<body class="locked">/);
     const worldCard = html.match(/id="worlds-card">([\s\S]*?)<\/section>/)[1];
     assert.match(worldCard, /id="version-chips"/);
@@ -782,7 +783,7 @@ test("configured server shows playit tunnel info, live status, and multiplexes M
     assert.match(html, /data-version="1\.20\.6"/);
     assert.match(html, /data-version="1\.19\.4"/);
     assert.doesNotMatch(html, /chip-world/);
-    assert.match(html, /Switch &amp; Restart/);
+    assert.match(html, /Switch &amp; restart/);
     const lockedVersion = await fetch(`http://127.0.0.1:${port}/api/version`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -880,7 +881,7 @@ test("configured server shows playit tunnel info, live status, and multiplexes M
       buildTestLevelDat({ versionName: "1.20.6", dataVersion: 3839 })
     );
 
-    const worldsWithVersions = await (await fetch(`http://127.0.0.1:${port}/api/worlds`)).json();
+    const worldsWithVersions = await (await fetch(`http://127.0.0.1:${port}/api/worlds`, { headers: { Cookie: cookie } })).json();
     const oldWorldEntry = worldsWithVersions.worlds.find((w) => w.name === "world-1-20-6");
     assert.equal(oldWorldEntry.mcVersion, "1.20.6");
     assert.equal(oldWorldEntry.versionRelation, "older");
@@ -968,7 +969,7 @@ test("configured server shows playit tunnel info, live status, and multiplexes M
       "creative-flat\nFLAT\npockets-seed\n"
     );
 
-    const worldsWhileCreating = await (await fetch(`http://127.0.0.1:${port}/api/worlds`)).json();
+    const worldsWhileCreating = await (await fetch(`http://127.0.0.1:${port}/api/worlds`, { headers: { Cookie: cookie } })).json();
     assert.equal(worldsWhileCreating.activeLevel, "world");
     assert.equal(worldsWhileCreating.selectedLevel, "creative-flat");
 
@@ -1057,7 +1058,7 @@ test("configured server shows playit tunnel info, live status, and multiplexes M
     const pausedHtml = await (await fetch(`http://127.0.0.1:${port}/`)).text();
     assert.match(pausedHtml, /class="card tunnel-paused" id="join-card"/);
     assert.match(pausedHtml, /Public access is paused/);
-    assert.match(pausedHtml, /class="tunnel-label-idle">Resume tunnel/);
+    assert.match(pausedHtml, /id="tunnel-toggle-btn"[^>]*>Resume</);
     assert.doesNotMatch(pausedHtml, /Anyone with this address can join/);
 
     const resumeRes = await fetch(`http://127.0.0.1:${port}/api/playit`, {
@@ -1132,7 +1133,7 @@ test("configured server shows playit tunnel info, live status, and multiplexes M
     assert.equal(fs.existsSync(path.join(tmpDataDir, ".pockets-no-world")), true);
 
     const noWorldHtml = await (await fetch(`http://127.0.0.1:${port}/`)).text();
-    assert.match(noWorldHtml, /Select a World/);
+    assert.match(noWorldHtml, /Select a world/);
     assert.match(noWorldHtml, /needs-world/);
     assert.match(noWorldHtml, /id="no-world-banner"[^>]*visible/);
 
@@ -1320,6 +1321,10 @@ test("startup log parser reports download, world loading, errors, and online pha
 
   const failed = parseStartupLog(base + "[init] [ERROR] Failed to install vanilla Minecraft version latest,1.21.5\n");
   assert.match(failed.error, /Failed to install/);
+  assert.equal(failed.failed, true);
+  // Output after an error shows the server moved on, so it is no longer a failed start.
+  const recovered = parseStartupLog(base + "[init] [ERROR] Failed to load a setting\n[init] Starting the Minecraft server...\n");
+  assert.equal(recovered.failed, false);
 });
 
 test("older worlds are marked for Upgrade on uncached latest when a newer world or pinned version exists", async () => {
@@ -1330,6 +1335,7 @@ test("older worlds are marked for Upgrade on uncached latest when a newer world 
   await fs.promises.writeFile(path.join(tmpDataDir, "world-1215", "level.dat"), buildTestLevelDat({ versionName: "1.21.5" }));
 
   const app = createApp({
+    dashboardPassword: "pw",
     host: "127.0.0.1",
     port: 0,
     dataDir: tmpDataDir,
@@ -1341,7 +1347,15 @@ test("older worlds are marked for Upgrade on uncached latest when a newer world 
   });
   const { port } = await app.start();
   try {
-    const res = await (await fetch(`http://127.0.0.1:${port}/api/worlds`)).json();
+    const visitor = await (await fetch(`http://127.0.0.1:${port}/api/worlds`)).json();
+    assert.deepEqual(visitor.worlds.map((w) => w.name), ["world"], "visitors only see the current world");
+    const session = await fetch(`http://127.0.0.1:${port}/api/session`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: "pw" }),
+    });
+    const Cookie = session.headers.get("set-cookie").split(";")[0];
+    const res = await (await fetch(`http://127.0.0.1:${port}/api/worlds`, { headers: { Cookie } })).json();
     const w1215 = res.worlds.find((w) => w.name === "world-1215");
     const wLatest = res.worlds.find((w) => w.name === "world");
     assert.equal(w1215.versionRelation, "older");
@@ -1380,7 +1394,7 @@ test("switch previews protect saves and an explicit pause never starts a differe
   const session = await post("session", { password: "test" });
   headers.Cookie = session.headers.get("set-cookie").split(";")[0];
 
-  const data = await (await fetch(base + "worlds")).json();
+  const data = await (await fetch(base + "worlds", { headers })).json();
   assert.equal(data.resolvedVersions.latest, "1.21.4");
   assert.equal(data.resolvedVersions.snapshot, "snapshot");
   const other = data.worlds.find((w) => w.name === "other");
@@ -1422,12 +1436,13 @@ test("live setting parsers handle server.properties, player lists, and log comma
       "max-players=12",
       "white-list=true",
     ].join("\n")),
-    { difficulty: "hard", mode: "creative", maxPlayers: "12", whitelistEnabled: true }
+    { difficulty: "hard", mode: "creative", maxPlayers: "12", whitelistEnabled: true, motd: null }
   );
   assert.deepEqual(
     parseServerProperties("difficulty=peaceful\ngamemode=adventure\nwhite-list=false\nmax-players=invalid\n"),
-    { difficulty: "peaceful", mode: "adventure", maxPlayers: null, whitelistEnabled: false }
+    { difficulty: "peaceful", mode: "adventure", maxPlayers: null, whitelistEnabled: false, motd: null }
   );
+  assert.equal(parseServerProperties("motd=\\u00a7aCastle\\: Home\\nSecond line").motd, "Castle: Home\nSecond line");
 
   const ops = parsePlayerListJson(JSON.stringify([
     { uuid: "8667ba71-b85a-4004-af54-457a9734eed7", name: "Steve", level: 4 },
@@ -1557,10 +1572,8 @@ test("in-game ops, whitelist, difficulty, and game mode changes reflect live in 
   assert.equal(liveStatus.presence.online[0].op, true);
 
   const html = await (await fetch(`http://127.0.0.1:${port}/`)).text();
-  assert.match(html, /id="settings-mode-value">creative<\/span>/);
-  assert.match(html, /id="settings-difficulty-value">hard<\/span>/);
-  assert.match(html, /id="settings-ops">1 configured<\/td>/);
-  assert.match(html, /id="settings-whitelist">On \(2\)<\/td>/);
+  assert.match(html, /<option value="creative" selected>/);
+  assert.match(html, /<option value="hard" selected>/);
   assert.match(html, /id="tunnel-whitelist-text">Whitelist enabled \(2 players\)<\/span>/);
   // Locked status and HTML must never expose offline player lists.
   assert.equal(liveStatus.access, undefined);
@@ -1774,4 +1787,88 @@ test("unlocked dashboard controls update difficulty, mode, whitelist, and ops vi
     "deop Steve",
     "whitelist remove Alex",
   ]);
+});
+
+test("worlds download as a zip the importer accepts, and the running world is copied with saving paused", async (t) => {
+  const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "mc-export-"));
+  // One file above the in-memory limit exercises the streamed path.
+  const large = Buffer.alloc(17 * 1024 * 1024, "minecraft");
+  for (const name of ["world", "castle"]) {
+    await fs.promises.mkdir(path.join(dataDir, name, "region"), { recursive: true });
+    await fs.promises.writeFile(path.join(dataDir, name, "level.dat"), buildTestLevelDat({ versionName: "1.21.4" }));
+    await fs.promises.writeFile(path.join(dataDir, name, "session.lock"), "lock");
+    await fs.promises.writeFile(path.join(dataDir, name, "region", "r.0.0.mca"), "region-bytes");
+    await fs.promises.writeFile(path.join(dataDir, name, "region", "r.1.0.mca"), large);
+  }
+  const commands = [];
+  const app = createApp({
+    host: "127.0.0.1", port: 0, dataDir, mcHost: "127.0.0.1", mcPort: 1, eula: "true",
+    dashboardPassword: "pw", rconPassword: "r", presenceIntervalMs: 0,
+    sendRcon: async ({ command }) => {
+      commands.push(command);
+      return "";
+    },
+  });
+  const { port } = await app.start();
+  t.after(async () => {
+    await app.stop();
+    await fs.promises.rm(dataDir, { recursive: true, force: true });
+  });
+  const base = `http://127.0.0.1:${port}/api/`;
+  const post = (route, headers = {}, body = "{}") =>
+    fetch(base + route, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body });
+
+  assert.equal((await post("worlds/castle/export")).status, 401);
+  const session = await post("session", {}, JSON.stringify({ password: "pw" }));
+  const auth = { Cookie: session.headers.get("set-cookie").split(";")[0] };
+  assert.equal((await post("worlds/castle/export", { ...auth, "Sec-Fetch-Site": "cross-site" })).status, 403);
+  assert.equal((await post("worlds/missing/export", auth)).status, 404);
+  assert.equal((await post("worlds/..%2F..%2Fetc/export", auth)).status, 400);
+
+  for (const name of ["castle", "world"]) {
+    commands.length = 0;
+    const { url } = await (await post(`worlds/${name}/export`, auth)).json();
+    assert.deepEqual(commands, name === "world" ? ["save-off", "save-all flush", "save-on"] : []);
+    assert.equal((await fetch(`http://127.0.0.1:${port}${url}`)).status, 401);
+    const res = await fetch(`http://127.0.0.1:${port}${url}`, { headers: auth });
+    assert.equal(res.headers.get("content-type"), "application/zip");
+    assert.match(res.headers.get("content-disposition"), new RegExp(`filename="${name}-\\d{4}-\\d\\d-\\d\\d\\.zip"`));
+    const zipPath = path.join(dataDir, `${name}.zip`);
+    await fs.promises.writeFile(zipPath, Buffer.from(await res.arrayBuffer()));
+    assert.equal((await fetch(`http://127.0.0.1:${port}${url}`, { headers: auth })).status, 404, "links work once");
+
+    await importWorldFromZip({ zipPath, dataDir, worldName: `${name}-copy`, activeLevel: "world" });
+    const copy = path.join(dataDir, `${name}-copy`);
+    assert.equal(await fs.promises.readFile(path.join(copy, "region", "r.0.0.mca"), "utf8"), "region-bytes");
+    assert.ok(large.equals(await fs.promises.readFile(path.join(copy, "region", "r.1.0.mca"))));
+    assert.equal(fs.existsSync(path.join(copy, "session.lock")), false);
+  }
+  assert.equal(fs.existsSync(path.join(dataDir, ".world-exports")), false, "temporary copies are removed");
+
+});
+
+test("saving is turned back on if the dashboard stopped while copying a running world", async () => {
+  const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "mc-export-recover-"));
+  await fs.promises.mkdir(path.join(dataDir, ".world-exports", "leftover"), { recursive: true });
+  const commands = [];
+  const app = createApp({
+    host: "127.0.0.1", port: 0, dataDir, mcHost: "127.0.0.1", mcPort: 1, eula: "true", rconPassword: "r",
+    presenceIntervalMs: 0, sendRcon: async ({ command }) => { commands.push(command); return ""; },
+  });
+  await app.start();
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(commands, ["save-on"]);
+    assert.equal(fs.existsSync(path.join(dataDir, ".world-exports")), false);
+  } finally {
+    await app.stop();
+    await fs.promises.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("the message of the day names the server unless it is a default", () => {
+  const title = (motd) => renderDashboardHtml({ eulaAccepted: true, motd }, "localhost:1").match(/<h1[^>]*>([^<]*)</)[1];
+  assert.equal(title("Castle Club\nWelcome"), "Castle Club");
+  assert.equal(title("A Minecraft Server powered by Pockets"), "Minecraft Java Server");
+  assert.equal(title(""), "Minecraft Java Server");
 });

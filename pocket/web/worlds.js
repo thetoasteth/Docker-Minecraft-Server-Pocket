@@ -672,7 +672,30 @@ async function importWorldFromZip({
   }
 }
 
-async function listWorlds(dataDir, activeLevel = "world", selectedLevel = activeLevel) {
+const WORLD_SIZE_TTL_MS = 60 * 1000;
+const worldSizeCache = new Map();
+
+async function measureDir(dir) {
+  let total = 0;
+  const entries = await fs.promises.readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) total += await measureDir(full);
+    else if (entry.isFile()) total += await fs.promises.lstat(full).then((s) => s.size, () => 0);
+  }
+  return total;
+}
+
+// Walking a large save is slow, so sizes are reused briefly and shared between simultaneous requests.
+function getWorldSize(worldPath) {
+  const cached = worldSizeCache.get(worldPath);
+  if (cached && Date.now() - cached.at < WORLD_SIZE_TTL_MS) return cached.size;
+  const size = measureDir(worldPath);
+  worldSizeCache.set(worldPath, { at: Date.now(), size });
+  return size;
+}
+
+async function listWorlds(dataDir, activeLevel = "world", selectedLevel = activeLevel, { includeSize = false } = {}) {
   const nextLevel = selectedLevel || activeLevel;
   let canImport = false;
   try {
@@ -701,7 +724,7 @@ async function listWorlds(dataDir, activeLevel = "world", selectedLevel = active
       continue;
     }
 
-    const [hasNether, hasEnd, regionFiles, meta] = await Promise.all([
+    const [hasNether, hasEnd, regionFiles, meta, sizeBytes] = await Promise.all([
       fs.promises
         .stat(path.join(worldPath, "DIM-1"))
         .then((s) => s.isDirectory())
@@ -715,6 +738,7 @@ async function listWorlds(dataDir, activeLevel = "world", selectedLevel = active
         .then((list) => list.filter((f) => f.endsWith(".mca")).length)
         .catch(() => 0),
       readWorldMetadata(path.join(worldPath, "level.dat")),
+      includeSize ? getWorldSize(worldPath) : null,
     ]);
 
     worlds.push({
@@ -727,6 +751,7 @@ async function listWorlds(dataDir, activeLevel = "world", selectedLevel = active
       hasNether,
       hasEnd,
       regionFiles,
+      sizeBytes,
       updatedAt: levelStat.mtime.toISOString(),
     });
   }
