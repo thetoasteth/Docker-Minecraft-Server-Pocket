@@ -52,6 +52,15 @@ services:
           fi
           printf '%s\n' "$$ENV_MODE" > /data/.pockets-env-mode 2>/dev/null || true
 
+          ENV_MOTD="$${MOTD:-A Minecraft Server powered by Pockets}"
+          if [ -f /data/.pockets-env-motd ]; then
+            PREV_ENV_MOTD="$$(cat /data/.pockets-env-motd)"
+            if [ -n "$$PREV_ENV_MOTD" ] && [ "$$PREV_ENV_MOTD" != "$$ENV_MOTD" ]; then
+              rm -f /data/.pockets-selected-motd 2>/dev/null || true
+            fi
+          fi
+          printf '%s\n' "$$ENV_MOTD" > /data/.pockets-env-motd 2>/dev/null || true
+
           VERSION_LIST="$$(printf '%s' "$${VERSION:-LATEST}" | tr -d '[:space:]')"
           FIRST_ENTRY=""
           SELECTED=""
@@ -99,6 +108,11 @@ services:
             esac
           fi
           EFFECTIVE_MODE="$${SEL_MODE:-$$ENV_MODE}"
+          SEL_MOTD=""
+          if [ -f /data/.pockets-selected-motd ]; then
+            SEL_MOTD="$$(cat /data/.pockets-selected-motd)"
+          fi
+          EFFECTIVE_MOTD="$${SEL_MOTD:-$$ENV_MOTD}"
           printf '%s' "$$EFFECTIVE_VERSION" > /data/.pockets-running-version 2>/dev/null || true
         }
 
@@ -190,6 +204,7 @@ services:
             export LEVEL="$$EFFECTIVE_LEVEL"
             export DIFFICULTY="$$EFFECTIVE_DIFFICULTY"
             export MODE="$$EFFECTIVE_MODE"
+            export MOTD="$$EFFECTIVE_MOTD"
             printf '%s' "$$EFFECTIVE_VERSION" > /data/.pockets-running-version 2>/dev/null || true
             printf '%s' "$$EFFECTIVE_LEVEL" > /data/.pockets-running-level 2>/dev/null || true
             echo "[pockets] Using Minecraft VERSION=$$VERSION LEVEL=$$EFFECTIVE_LEVEL (available: $$VERSION_LIST)"
@@ -268,6 +283,27 @@ services:
               fi
             fi
             mkdir -p "$$JAR_CACHE_ROOT" 2>/dev/null && printf '%s\n' "$$CACHE_KEY" > "$$JAR_CACHE_ROOT/.active-key" 2>/dev/null || true
+            # Install default 64x64 Pockets server icon for the Minecraft multiplayer list unless customized.
+            if [ -z "$${ICON:-}" ] && [ ! -s /data/server-icon.png ]; then
+              if printf '%s' \
+                'iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAB5ElEQVR42u2YuW4CMRCGeYUc' \
+                'EMj9cClWCikoKChIQUGTR8tLAHtf3PRBWogsMp5ZyeuMLfnXXw7S96Fdr+3Wq+VpOQFugRfL' \
+                '4wScgKrAs+VxAoYLHA67Y/f77bmb3e7U7XZ97mqzqbpcr09drcpzi+Wyal6Wv82Komqa51WT' \
+                'Y7OsapymVaNjCYEnNOz0SRLhhIQAO32ShI0IsNE3IsBJH8eUwCMadvo4DnBCQoCdvhkBRvoo' \
+                'UhP4z4D0tMCDMQHpo8jHf2WWwF96mwRA+jBUE2B5a0X6MFwoCbDT0wL3aNjpg2CBE5ICzPRB' \
+                'MFcSYKdvRoCRnhbooWGn9/05TkgIsNP7/qwRgUv6njGpIwD89wYJdNHInpyuMSEEZM+9XQLA' \
+                'WyvOvH9/aa2iALzmGCRwh0a2YoozugVwwpoCl+u9XQLA18oiAfhba5BAB41spyDO6BbACesI' \
+                'APsciwTgXVrHmBACsj2mXQLADtkggTYa2f6+bUxoAfB0Is5MpxOtVRKQna3EmcnkU2vVBYCT' \
+                'oTgzHo+0lhC4RSM714ozo9FQa3FCQkB2KhdnhsOB1qoLAHcK4sxg8KG1igLwjYg40+97WksI' \
+                '3KCR3eeIM573prU4ISFgfpwAu8C15XECTkBV4MryOAHu/AApphSgBoH6IgAAAABJRU5ErkJg' \
+                'gg==' \
+                | base64 -d > /data/.pockets-server-icon.tmp 2>/dev/null && [ -s /data/.pockets-server-icon.tmp ]; then
+                chmod 644 /data/.pockets-server-icon.tmp 2>/dev/null || true
+                mv -f /data/.pockets-server-icon.tmp /data/server-icon.png 2>/dev/null || rm -f /data/.pockets-server-icon.tmp 2>/dev/null || true
+              else
+                rm -f /data/.pockets-server-icon.tmp 2>/dev/null || true
+              fi
+            fi
             # Entrypoint runs as root before /start drops to UID:GID (default 1000:1000);
             # ensure restored manifests, JARs, and .pockets-* files are owned by the server UID so mc-image-helper and web can write them.
             DATA_OWNER="$$(stat -c '%u:%g' /data 2>/dev/null || echo 1000:1000)"
@@ -275,7 +311,7 @@ services:
               0:*|"") DATA_OWNER="1000:1000" ;;
             esac
             chown -R "$$DATA_OWNER" "$$JAR_CACHE_ROOT" 2>/dev/null || true
-            chown "$$DATA_OWNER" /data/*.jar /data/.*manifest*.json /data/.pockets-* /data/server.properties 2>/dev/null || true
+            chown "$$DATA_OWNER" /data/*.jar /data/.*manifest*.json /data/.pockets-* /data/server.properties /data/server-icon.png 2>/dev/null || true
             if [ -f /data/.pockets-new-world ]; then
               NEW_W_NAME=""
               NEW_W_TYPE=""
@@ -355,6 +391,7 @@ services:
       MC_MEMORY: "${MEMORY:-2G}"
       MC_MODE: "${MODE:-survival}"
       MC_DIFFICULTY: "${DIFFICULTY:-normal}"
+      MC_MOTD: "${MOTD:-A Minecraft Server powered by Pockets}"
       MC_MAX_PLAYERS: "${MAX_PLAYERS:-20}"
       MC_LEVEL: "${LEVEL:-world}"
       MC_OPS: "${OPS:-}"

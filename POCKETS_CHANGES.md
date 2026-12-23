@@ -67,3 +67,8 @@
 - Animate the empty-server campfire with a calm pixel flame
 - Balance the dashboard with server settings beside worlds and a separate Player access card
 - Release v1.1.0
+- Add unlocked dashboard screenshot and update README
+- Add dashboard message of the day editor with pen icon when unlocked
+- Add default Pockets server icon for the Minecraft multiplayer server list
+- Release v1.2.0
+- Add Pockets Hub install instructions to README

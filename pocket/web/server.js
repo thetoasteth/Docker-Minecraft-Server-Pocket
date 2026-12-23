@@ -316,10 +316,29 @@ function parseStartupLog(text) {
 }
 
 // The message of the day doubles as the server's name, unless it was never changed from a default.
+const DEFAULT_MOTD = "A Minecraft Server powered by Pockets";
 const DEFAULT_MOTD_RE = /^\s*(?:A Minecraft Server(?: powered by Pockets)?)?\s*$/i;
+const MAX_MOTD_LINE_LENGTH = 120;
 function serverNameFromMotd(motd) {
   const first = String(motd || "").split("\n").map((l) => l.trim()).find(Boolean) || "";
   return DEFAULT_MOTD_RE.test(first) ? "" : first;
+}
+
+function normalizeMotdInput(raw) {
+  if (typeof raw !== "string") {
+    throw new Error("Expected a message of the day string.");
+  }
+  const cleaned = raw.replace(/\r\n?/g, "\n").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+  const lines = cleaned.split("\n").map((line) => line.trim()).filter(Boolean);
+  if (lines.length > 2) {
+    throw new Error("Message of the day can have at most two lines.");
+  }
+  for (const line of lines) {
+    if (line.length > MAX_MOTD_LINE_LENGTH) {
+      throw new Error(`Each line can be at most ${MAX_MOTD_LINE_LENGTH} characters.`);
+    }
+  }
+  return lines.join("\n");
 }
 
 // Plain-language next step for common startup failures. The raw line is always shown next to it.
@@ -807,6 +826,11 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       ? `Server paused on Minecraft ${selectedVersion} — select a compatible world or create a new one below to start.`
       : "Checking server status...";
   const serverName = config.eulaAccepted ? serverNameFromMotd(config.motd) : "";
+  const configuredMotd = typeof config.configuredMotd === "string"
+    ? config.configuredMotd
+    : String(config.motd || "");
+  const motdPendingRestart = Boolean(config.motdPendingRestart);
+  const penIcon = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>`;
 
   const setupSectionHtml = renderSetupSection(config);
   const playitPaused = Boolean(auth.playitPaused);
@@ -1117,6 +1141,27 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       gap: 6px 12px;
       flex-wrap: wrap;
     }
+    .server-name-wrap {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      min-width: 0;
+      max-width: 100%;
+    }
+    .motd-edit-btn {
+      display: inline-grid;
+      place-items: center;
+      flex: none;
+      background: transparent;
+      color: var(--muted);
+      border-color: transparent;
+      padding: 4px;
+      min-height: 28px;
+      min-width: 28px;
+    }
+    .motd-edit-btn:hover { color: var(--text); }
+    .motd-edit-btn.pending { color: #f5cd79; }
+    .motd-edit-btn:disabled { opacity: 0.4; cursor: default; }
     .brand {
       display: flex;
       align-items: center;
@@ -2263,7 +2308,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     @media (pointer: coarse) {
       button, .setting-select, .inline-add-form input, .inline-add-form button { min-height: 40px; }
       .toggle-pill, button.link-btn, #refresh-btn { min-height: 40px; }
-      .world-copy, .player-chip button, .world-row button.danger, .world-row .actions button.world-download { min-width: 40px; min-height: 40px; place-items: center; }
+      .world-copy, .motd-edit-btn, .player-chip button, .world-row button.danger, .world-row .actions button.world-download { min-width: 40px; min-height: 40px; place-items: center; }
       .player-chip { padding: 0 0 0 12px; }
       .tunnel-details summary, .other-worlds summary { padding: 12px 0; }
       a.world-link { min-height: 40px; }
@@ -2278,7 +2323,10 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           <img id="server-icon" src="/favicon.svg" alt="">
           <div class="brand-text">
             <div class="server-title">
-              <h1 id="server-name">${escapeHtml(serverName || "Minecraft Java Server")}</h1>
+              <span class="server-name-wrap">
+                <h1 id="server-name">${escapeHtml(serverName || "Minecraft Java Server")}</h1>
+                ${config.eulaAccepted ? `<button id="motd-edit-btn" class="motd-edit-btn admin-only${motdPendingRestart ? " pending" : ""}" type="button" title="${motdPendingRestart ? "Message of the day saved — applies on next restart" : "Edit message of the day"}" aria-label="Edit message of the day">${penIcon}</button>` : ""}
+              </span>
               <span id="server-status" class="${initialStatus}" role="status">
                 <span class="dot"></span>
                 <span id="status-text">${escapeHtml(initialStatusText)}</span>
@@ -2544,6 +2592,30 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     </form>
   </dialog>
 
+  <dialog id="motd-dialog" class="upgrade-dialog" aria-labelledby="motd-dialog-title">
+    <form id="motd-form" class="upgrade-dialog-stack">
+      <h3 id="motd-dialog-title">Message of the day</h3>
+      <div class="field">
+        <label class="label" for="motd-line1">Title (line 1)</label>
+        <input id="motd-line1" type="text" maxlength="120" placeholder="e.g. Oakridge SMP" autocomplete="off">
+      </div>
+      <div class="field">
+        <label class="label" for="motd-line2">Subtitle (line 2 · optional)</label>
+        <input id="motd-line2" type="text" maxlength="120" placeholder="Optional second line" autocomplete="off">
+      </div>
+      <p class="hint">Line 1 names this server on the dashboard and in Minecraft. Leave both blank to use the default.</p>
+      <div id="motd-pending-note" class="inline-notice" role="status"></div>
+      <div id="motd-warning" class="upgrade-warning" hidden></div>
+      <p id="motd-restart-hint" class="hint"></p>
+      <div id="motd-error" class="inline-notice err" role="alert"></div>
+      <div class="actions">
+        <button id="motd-cancel" type="button">Cancel</button>
+        <button id="motd-save-later" type="button" hidden>Save for later</button>
+        <button id="motd-save-btn" class="primary" type="submit">Save &amp; restart</button>
+      </div>
+    </form>
+  </dialog>
+
   <script>
     (function () {
       var EULA_ACCEPTED = ${config.eulaAccepted ? "true" : "false"};
@@ -2578,6 +2650,31 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
 
       var serverName = ${JSON.stringify(serverName).replace(/</g, "\\u003c")};
       var serverNameEl = document.getElementById("server-name");
+      var configuredMotd = ${JSON.stringify(configuredMotd).replace(/</g, "\\u003c")};
+      var motdPendingRestart = ${motdPendingRestart ? "true" : "false"};
+      var lastOnlinePlayers = 0;
+      var motdEditBtn = document.getElementById("motd-edit-btn");
+      var motdDialog = document.getElementById("motd-dialog");
+      var motdForm = document.getElementById("motd-form");
+      var motdLine1 = document.getElementById("motd-line1");
+      var motdLine2 = document.getElementById("motd-line2");
+      var motdPendingNote = document.getElementById("motd-pending-note");
+      var motdWarning = document.getElementById("motd-warning");
+      var motdRestartHint = document.getElementById("motd-restart-hint");
+      var motdError = document.getElementById("motd-error");
+      var motdCancel = document.getElementById("motd-cancel");
+      var motdSaveLater = document.getElementById("motd-save-later");
+      var motdSaveBtn = document.getElementById("motd-save-btn");
+
+      function syncMotdEditBtn() {
+        if (!motdEditBtn) return;
+        motdEditBtn.classList.toggle("pending", Boolean(motdPendingRestart));
+        motdEditBtn.title = motdPendingRestart
+          ? "Message of the day saved — applies on next restart"
+          : "Edit message of the day";
+        motdEditBtn.disabled = Boolean(typeof pendingSwitch !== "undefined" && pendingSwitch);
+      }
+
       // The first line of the message of the day is the heading; returns any second line.
       function applyServerName(motd) {
         var lines = String(motd || "").split(String.fromCharCode(10)).map(function (l) { return l.trim(); }).filter(Boolean);
@@ -3317,6 +3414,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           chooseVersion(currentNoWorld ? selectedId : "");
           setInlineNotice(settingsNotice, "", "");
           setInlineNotice(accessNotice, "", "");
+          if (motdDialog && motdDialog.open) motdDialog.close();
           lastAccess = null;
           renderChipList(whitelistChips, [], "whitelist", "No whitelisted players yet.");
           renderChipList(opsChips, [], "op", "No operators yet.");
@@ -4327,6 +4425,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
             if (pendingSwitch && (s.error || Date.now() >= fastUntil)) {
               setInlineNotice(worldNotice, "warn", "Startup has not finished. Check the startup progress at the top for details.");
               pendingSwitch = null;
+              syncMotdEditBtn();
               loadWorlds();
             }
             if (s.noWorld || s.phase === "paused") {
@@ -4424,6 +4523,13 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         if (settingsMaxPlayers && cfg.maxPlayers != null) {
           settingsMaxPlayers.textContent = String(cfg.maxPlayers);
         }
+        if (typeof cfg.configuredMotd === "string") {
+          configuredMotd = cfg.configuredMotd;
+        }
+        if (typeof cfg.motdPendingRestart === "boolean") {
+          motdPendingRestart = cfg.motdPendingRestart;
+        }
+        syncMotdEditBtn();
         var wlCount = typeof cfg.whitelistCount === "number" ? cfg.whitelistCount : 0;
         var wlEnabled = typeof cfg.whitelistEnabled === "boolean" ? cfg.whitelistEnabled : wlCount > 0;
         if (whitelistToggleBtn && !whitelistToggleBtn.disabled) {
@@ -4489,6 +4595,88 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         settingsDifficultySelect.addEventListener("change", function () {
           var prev = lastDifficultyVal;
           saveServerSetting({ difficulty: settingsDifficultySelect.value }, settingsDifficultySelect, prev);
+        });
+      }
+
+      function openMotdEditor() {
+        if (!motdDialog || pendingSwitch) return;
+        var parts = String(configuredMotd || "").replace(/\\r\\n?/g, String.fromCharCode(10)).split(String.fromCharCode(10)).map(function (l) { return l.trim(); }).filter(Boolean);
+        var line1 = parts[0] || "";
+        var line2 = parts.slice(1).join(" ");
+        var isDefaultOnly = ${DEFAULT_MOTD_RE}.test(line1) && !line2;
+        motdLine1.value = line1;
+        motdLine2.value = line2;
+        setInlineNotice(motdError, "", "");
+        setInlineNotice(motdPendingNote, motdPendingRestart ? "warn" : "", motdPendingRestart ? "Saved — waiting for the next restart." : "");
+        if (lastOnline === true) {
+          if (lastOnlinePlayers > 0) {
+            motdWarning.textContent = "Restarting now disconnects " + lastOnlinePlayers + (lastOnlinePlayers === 1 ? " online player." : " online players.");
+            motdWarning.hidden = false;
+            motdRestartHint.textContent = "";
+            motdRestartHint.hidden = true;
+          } else {
+            motdWarning.hidden = true;
+            motdRestartHint.textContent = "Applying now restarts the server (takes about a minute).";
+            motdRestartHint.hidden = false;
+          }
+          motdSaveLater.hidden = false;
+          motdSaveBtn.textContent = "Save & restart";
+        } else {
+          motdWarning.hidden = true;
+          motdRestartHint.textContent = "Will appear the next time the server starts.";
+          motdRestartHint.hidden = false;
+          motdSaveLater.hidden = true;
+          motdSaveBtn.textContent = "Save";
+        }
+        motdDialog.showModal();
+        motdLine1.focus();
+        if (isDefaultOnly) motdLine1.select();
+      }
+
+      async function submitMotd(restart) {
+        if (!motdDialog) return;
+        var lines = [motdLine1.value.trim(), motdLine2.value.trim()].filter(Boolean);
+        var nextMotd = lines.join(String.fromCharCode(10));
+        motdSaveBtn.disabled = motdSaveLater.disabled = motdCancel.disabled = true;
+        setInlineNotice(motdError, "", "");
+        try {
+          var res = await fetch("/api/motd", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({ motd: nextMotd, restart: restart }),
+          });
+          var body = await res.json();
+          if (res.status === 401) {
+            motdDialog.close();
+            handleLockedResponse(res.status);
+            return;
+          }
+          if (!res.ok) throw new Error((body && body.error) || "Could not update message of the day.");
+          if (typeof body.configuredMotd === "string") configuredMotd = body.configuredMotd;
+          if (body.config) syncServerSettings(body.config);
+          motdDialog.close();
+          if (body.restarting) {
+            pendingSwitch = { motd: body.motd || "", sawOffline: false };
+            syncMotdEditBtn();
+            motdEl.textContent = "Restarting to update the message of the day…";
+            startFastPolling(300, false);
+          } else if (lastOnline !== true) {
+            applyServerName(body.motd || "");
+          }
+        } catch (err) {
+          setInlineNotice(motdError, "err", err && err.message ? err.message : "Could not update message of the day.");
+        } finally {
+          motdSaveBtn.disabled = motdSaveLater.disabled = motdCancel.disabled = false;
+        }
+      }
+
+      if (motdEditBtn) motdEditBtn.addEventListener("click", openMotdEditor);
+      if (motdCancel) motdCancel.addEventListener("click", function () { motdDialog.close(); });
+      if (motdSaveLater) motdSaveLater.addEventListener("click", function () { submitMotd(false); });
+      if (motdForm) {
+        motdForm.addEventListener("submit", function (event) {
+          event.preventDefault();
+          submitMotd(lastOnline === true);
         });
       }
 
@@ -4675,8 +4863,17 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
             if (mc.online && !(vState && vState.noWorld)) {
               var wasOffline = lastOnline === false || lastOnline === null;
               lastOnline = true;
+              lastOnlinePlayers = typeof mc.playersOnline === "number" ? mc.playersOnline : 0;
               var switchFinished = false;
-              if (pendingSwitch && vState) {
+              if (pendingSwitch && pendingSwitch.motd !== undefined) {
+                var liveMotdClean = String(mc.motd || "").trim();
+                var wantMotdClean = String(pendingSwitch.motd || "").trim();
+                if (pendingSwitch.sawOffline || (wantMotdClean && liveMotdClean === wantMotdClean)) {
+                  pendingSwitch = null;
+                  switchFinished = true;
+                  fastUntil = 0;
+                }
+              } else if (pendingSwitch && vState) {
                 var versionMatched = !pendingSwitch.id || !vState.running || vState.running === pendingSwitch.id;
                 var levelMatched = !pendingSwitch.level || vState.runningLevel === pendingSwitch.level;
                 if (
@@ -4691,6 +4888,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
                   setInlineNotice(worldNotice, "", "");
                 }
               }
+              syncMotdEditBtn();
               if (wasOffline || switchFinished || changed) loadWorlds();
               if (startupCard && startupCard.hidden === false && !pendingSwitch && Date.now() >= fastUntil) {
                 renderStartup(null, true);
@@ -4700,6 +4898,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               var secondLine = applyServerName(mc.motd);
               setPageTitle(pendingSwitch ? "Restarting" : mc.playersOnline + " online");
               if (!pendingSwitch) motdEl.textContent = secondLine || (serverName ? "Minecraft Java Server" : "Online and ready to join.");
+              else if (pendingSwitch.motd !== undefined) motdEl.textContent = "Restarting to update the message of the day…";
               if (playersStat) playersStat.textContent = String(mc.playersOnline) + " / " + String(mc.playersMax);
               if (versionStat && mc.version) versionStat.textContent = mc.version;
               if (latencyStat) latencyStat.textContent = typeof mc.latencyMs === "number" ? mc.latencyMs + " ms" : "—";
@@ -4709,8 +4908,11 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               setDown(true);
               var wasRunningBefore = lastOnline !== false;
               lastOnline = false;
+              lastOnlinePlayers = 0;
               pendingSwitch = null;
+              syncMotdEditBtn();
               fastUntil = 0;
+              if (data.config && typeof data.config.motd === "string") applyServerName(data.config.motd);
               if (startupCard) renderStartup(null, true);
               setServerStatus("warn", vState.runningLevel ? "Stopping" : "Select a world");
               setPageTitle(vState.runningLevel ? "Stopping" : "Select a world");
@@ -4726,9 +4928,15 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               }
             } else {
               lastOnline = false;
+              lastOnlinePlayers = 0;
               if (pendingSwitch) pendingSwitch.sawOffline = true;
+              syncMotdEditBtn();
               if (changed) loadWorlds();
-              motdEl.textContent = pendingSwitch ? "Loading " + pendingSwitch.level + " on Minecraft " + versionLabel(pendingSwitch.id) + "…"
+              if (!pendingSwitch && data.config && typeof data.config.motd === "string") applyServerName(data.config.motd);
+              motdEl.textContent = pendingSwitch
+                ? (pendingSwitch.motd !== undefined
+                    ? "Restarting to update the message of the day…"
+                    : "Loading " + pendingSwitch.level + " on Minecraft " + versionLabel(pendingSwitch.id) + "…")
                 : worldData && !worldData.hasWorlds
                   ? "The first start downloads Minecraft and creates your world, usually in 30–90 seconds."
                   : "The server is starting.";
@@ -4805,6 +5013,7 @@ function createApp(options = {}) {
     memory: options.memory || process.env.MC_MEMORY || "2G",
     mode: options.mode || process.env.MC_MODE || "survival",
     difficulty: options.difficulty || process.env.MC_DIFFICULTY || "normal",
+    motd: String(options.motd ?? process.env.MC_MOTD ?? DEFAULT_MOTD).replace(/\r\n?/g, "\n").replace(/\n+$/, ""),
     maxPlayers: options.maxPlayers || process.env.MC_MAX_PLAYERS || "20",
     opsCount: opsList.length,
     whitelistCount: whitelistList.length,
@@ -4826,6 +5035,9 @@ function createApp(options = {}) {
   const envDifficultyFile = path.join(dataDir, ".pockets-env-difficulty");
   const selectedModeFile = path.join(dataDir, ".pockets-selected-mode");
   const envModeFile = path.join(dataDir, ".pockets-env-mode");
+  const selectedMotdFile = path.join(dataDir, ".pockets-selected-motd");
+  const envMotdFile = path.join(dataDir, ".pockets-env-motd");
+  let motdResetPending = false;
   const newWorldFile = path.join(dataDir, ".pockets-new-world");
   const noWorldFile = path.join(dataDir, ".pockets-no-world");
   const latestVersionFile = path.join(dataDir, ".pockets-latest-version");
@@ -5087,6 +5299,14 @@ function createApp(options = {}) {
     }
   }
 
+  async function readTextPreserveLines(file) {
+    try {
+      return (await fs.promises.readFile(file, "utf8")).replace(/\r\n?/g, "\n").replace(/\n+$/, "");
+    } catch (_err) {
+      return null;
+    }
+  }
+
   async function getVersionState() {
     const [want, runningRaw, envLevelRaw, selectedLevelRaw, runningLevelRaw, noWorldReason, knownLatestVersion] =
       await Promise.all([
@@ -5324,7 +5544,7 @@ function createApp(options = {}) {
   }
 
   async function readLiveServerSettings() {
-    const [propsRaw, opsRaw, whitelistRaw, selDiffRaw, envDiffRaw, selModeRaw, envModeRaw] = await Promise.all([
+    const [propsRaw, opsRaw, whitelistRaw, selDiffRaw, envDiffRaw, selModeRaw, envModeRaw, selMotdRaw, envMotdRaw] = await Promise.all([
       fs.promises.readFile(serverPropertiesFile, "utf8").catch(() => null),
       fs.promises.readFile(opsJsonFile, "utf8").catch(() => null),
       fs.promises.readFile(whitelistJsonFile, "utf8").catch(() => null),
@@ -5332,6 +5552,8 @@ function createApp(options = {}) {
       readTrimmed(envDifficultyFile),
       readTrimmed(selectedModeFile),
       readTrimmed(envModeFile),
+      readTextPreserveLines(selectedMotdFile),
+      readTextPreserveLines(envMotdFile),
       syncLiveLogTracker(),
     ]);
     const props = propsRaw !== null ? parseServerProperties(propsRaw) : null;
@@ -5364,6 +5586,8 @@ function createApp(options = {}) {
     const savedDifficulty = !envDiffChanged && selDiffRaw ? DIFFICULTY_MAP[selDiffRaw.toLowerCase()] || null : null;
     const envModeChanged = Boolean(envModeRaw && envModeRaw.toLowerCase() !== String(config.mode).toLowerCase());
     const savedMode = !envModeChanged && selModeRaw ? GAMEMODE_MAP[selModeRaw.toLowerCase()] || null : null;
+    const envMotdChanged = Boolean(envMotdRaw !== null && envMotdRaw !== config.motd);
+    const savedMotd = !envMotdChanged && selMotdRaw ? selMotdRaw : null;
 
     const opsCount = opsParsed ? opsParsed.count : config.opsCount;
     const whitelistCount = whitelistParsed ? whitelistParsed.count : config.whitelistCount;
@@ -5374,12 +5598,16 @@ function createApp(options = {}) {
     const mode = liveMode || baseMode;
     const difficulty = liveDifficulty || baseDifficulty;
     const maxPlayers = (props && props.maxPlayers) || config.maxPlayers;
+    const configuredMotd = savedMotd || (!envMotdChanged && props && props.motd) || config.motd;
+    const displayMotd = stripFormattingCodes(configuredMotd).slice(0, 300);
 
     return {
       mode,
       difficulty,
       maxPlayers,
-      motd: (props && props.motd) || "",
+      motd: displayMotd,
+      savedMotd,
+      configuredMotd,
       opsCount,
       whitelistCount,
       whitelistEnabled,
@@ -5397,11 +5625,24 @@ function createApp(options = {}) {
       minecraft && minecraft.online && typeof minecraft.playersMax === "number" && minecraft.playersMax > 0
         ? String(minecraft.playersMax)
         : null;
+    const online = Boolean(minecraft && minecraft.online);
+    if (!online || (motdResetPending && stripFormattingCodes(config.motd).trim() === String(minecraft.motd || "").trim())) {
+      motdResetPending = false;
+    }
+    const displayMotd = (online && minecraft.motd) || live.motd;
+    const configuredMotd = live.savedMotd || (motdResetPending ? config.motd : (online && minecraft.motd) || live.configuredMotd);
+    const motdPendingRestart = Boolean(
+      online &&
+      (live.savedMotd || motdResetPending) &&
+      stripFormattingCodes(configuredMotd).trim() !== String(minecraft.motd || "").trim()
+    );
     return {
       ...config,
       mode: live.mode,
       difficulty: live.difficulty,
-      motd: (minecraft && minecraft.online && minecraft.motd) || live.motd,
+      motd: displayMotd,
+      configuredMotd,
+      motdPendingRestart,
       maxPlayers: liveMax || live.maxPlayers,
       opsCount: live.opsCount,
       whitelistCount: live.whitelistCount,
@@ -5975,6 +6216,78 @@ function createApp(options = {}) {
         ? `${parts.join(" and ")}.`
         : `${parts.join(" and ")} — will apply when the server starts.`;
       sendJson(200, { ok: true, appliedLive, message, config: effectiveConfig });
+      return;
+    }
+
+    if (pathname === "/api/motd") {
+      if (method !== "POST") {
+        req.resume();
+        sendJson(405, { error: "Method Not Allowed" });
+        return;
+      }
+      if (!isSameOriginWrite(req)) {
+        req.resume();
+        sendJson(403, { error: "Cross-origin requests are not allowed." });
+        return;
+      }
+      if (!requireUnlocked()) return;
+      let parsed;
+      try {
+        parsed = JSON.parse((await readSmallBody(req, MAX_SESSION_BODY_BYTES)) || "{}");
+      } catch (_err) {
+        sendJson(400, { error: "Invalid request." });
+        return;
+      }
+      let nextMotd;
+      try {
+        nextMotd = normalizeMotdInput(parsed.motd);
+      } catch (err) {
+        sendJson(400, { error: err instanceof Error ? err.message : "Invalid message of the day." });
+        return;
+      }
+      const wantRestart = parsed.restart !== false;
+      try {
+        await fs.promises.mkdir(dataDir, { recursive: true });
+        await writeFileAtomic(envMotdFile, `${config.motd}\n`);
+        if (nextMotd) {
+          await writeFileAtomic(selectedMotdFile, `${nextMotd}\n`);
+          motdResetPending = false;
+        } else {
+          await fs.promises.rm(selectedMotdFile, { force: true });
+          motdResetPending = true;
+        }
+      } catch (err) {
+        sendJson(500, { error: `Could not save message of the day: ${err instanceof Error ? err.message : "unknown error"}` });
+        return;
+      }
+
+      const noWorldState = await readNoWorldState();
+      let restarting = false;
+      let message = "Saved. The new message of the day will apply on the next restart.";
+      if (wantRestart && config.eulaAccepted && rconPassword && !noWorldState) {
+        try {
+          await sendRcon({ host: rconHost, port: rconPort, password: rconPassword, command: "stop" });
+          restarting = true;
+          cachedStatus = null;
+          message = "Restarting to update the message of the day.";
+        } catch (_err) {
+          message = "Saved. The new message of the day will appear when the server starts.";
+        }
+      } else if (wantRestart && (!config.eulaAccepted || noWorldState)) {
+        message = "Saved. The new message of the day will appear when the server starts.";
+      }
+
+      const liveSettings = await readLiveServerSettings();
+      const effectiveConfig = buildEffectiveConfig(liveSettings, cachedStatus);
+      const effectiveDisplayMotd = stripFormattingCodes(nextMotd || config.motd).slice(0, 300);
+      sendJson(200, {
+        ok: true,
+        motd: effectiveDisplayMotd,
+        configuredMotd: nextMotd || config.motd,
+        restarting,
+        message,
+        config: effectiveConfig,
+      });
       return;
     }
 
@@ -6873,4 +7186,5 @@ module.exports = {
   parseLiveLogLine,
   classifyHost,
   normalizeLanAddress,
+  normalizeMotdInput,
 };

@@ -28,6 +28,7 @@ const {
   parseLiveLogLine,
   classifyHost,
   normalizeLanAddress,
+  normalizeMotdInput,
 } = require("./server");
 const { sendRconCommand, encodePacket } = require("./rcon");
 const { createSkinCache, normalizePlayerId, isValidSkinPng } = require("./avatars");
@@ -1871,4 +1872,206 @@ test("the message of the day names the server unless it is a default", () => {
   assert.equal(title("Castle Club\nWelcome"), "Castle Club");
   assert.equal(title("A Minecraft Server powered by Pockets"), "Minecraft Java Server");
   assert.equal(title(""), "Minecraft Java Server");
+
+  const enabledHtml = renderDashboardHtml({ eulaAccepted: true, motd: "Oakridge SMP" }, "localhost:1");
+  assert.match(enabledHtml, /id="motd-edit-btn"[^>]*admin-only/);
+  assert.match(enabledHtml, /id="motd-dialog"/);
+  const setupHtml = renderDashboardHtml({ eulaAccepted: false }, "localhost:1");
+  assert.doesNotMatch(setupHtml, /id="motd-edit-btn"/);
+});
+
+test("normalizeMotdInput validates and normalizes single and two-line messages", () => {
+  assert.equal(normalizeMotdInput("  Oakridge SMP  "), "Oakridge SMP");
+  assert.equal(normalizeMotdInput("Oakridge SMP\r\n  Cozy survival  \r\n"), "Oakridge SMP\nCozy survival");
+  assert.equal(normalizeMotdInput("   \n  "), "");
+  assert.equal(normalizeMotdInput("Line\x00One\nLine\x07Two"), "LineOne\nLineTwo");
+  assert.throws(() => normalizeMotdInput(42), /string/i);
+  assert.throws(() => normalizeMotdInput("One\nTwo\nThree"), /two lines/i);
+  assert.throws(() => normalizeMotdInput("a".repeat(121)), /120 characters/i);
+});
+
+test("unlocked dashboard updates message of the day via /api/motd with optional restart and env override", async (t) => {
+  const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "mc-motd-"));
+  await fs.promises.writeFile(
+    path.join(dataDir, "server.properties"),
+    "motd=Original Realm\n",
+    "utf8"
+  );
+
+  let fakeMcMotd = "Original Realm";
+  const fakeMc = net.createServer((socket) => {
+    let buffer = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      if (buffer.length > 5 && buffer.includes(Buffer.from([0x01, 0x00]))) {
+        const statusJson = JSON.stringify({
+          version: { name: "1.21.5", protocol: 770 },
+          players: { max: 20, online: 0, sample: [] },
+          description: { text: fakeMcMotd },
+        });
+        const strBuf = Buffer.from(statusJson, "utf8");
+        const payload = Buffer.concat([encodeVarInt(strBuf.length), strBuf]);
+        socket.write(packMcPacket(0x00, payload));
+        socket.end();
+      }
+    });
+  });
+  await new Promise((resolve) => fakeMc.listen(0, "127.0.0.1", resolve));
+  const mcPort = fakeMc.address().port;
+
+  const rconCalls = [];
+  let rconOnline = true;
+  const app = createApp({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir,
+    mcHost: "127.0.0.1",
+    mcPort,
+    eula: "true",
+    motd: "Env Default Realm",
+    dashboardPassword: "pw",
+    rconPassword: "rcon",
+    statusCacheTtlMs: 0,
+    presenceIntervalMs: 0,
+    sendRcon: async ({ command }) => {
+      if (!rconOnline) throw new Error("RCON offline");
+      rconCalls.push(command);
+      return "Stopping the server";
+    },
+  });
+  const { port } = await app.start();
+  t.after(async () => {
+    await app.stop();
+    await new Promise((resolve) => fakeMc.close(resolve));
+    await fs.promises.rm(dataDir, { recursive: true, force: true });
+  });
+
+  const base = `http://127.0.0.1:${port}/api/`;
+  const post = (route, body, headers = {}) =>
+    fetch(base + route, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+
+  // Auth, method, and CSRF checks
+  assert.equal((await fetch(base + "motd")).status, 405);
+  assert.equal((await post("motd", { motd: "Blocked" })).status, 401);
+
+  const unlock = await post("session", { password: "pw" });
+  assert.equal(unlock.status, 200);
+  const auth = { Cookie: unlock.headers.get("set-cookie").split(";")[0] };
+  assert.equal((await post("motd", { motd: "Blocked" }, { ...auth, "Sec-Fetch-Site": "cross-site" })).status, 403);
+  assert.equal((await post("motd", { motd: "One\nTwo\nThree" }, auth)).status, 400);
+
+  // Populate live status cache before saving for later
+  const initStatus = await (await fetch(base + "status")).json();
+  assert.equal(initStatus.config.motd, "Original Realm");
+  assert.equal(initStatus.config.motdPendingRestart, false);
+
+  // Save for later (restart: false) persists file without calling RCON stop
+  const saveLater = await post("motd", { motd: "Oakridge SMP\nCozy survival", restart: false }, auth);
+  assert.equal(saveLater.status, 200);
+  const laterBody = await saveLater.json();
+  assert.equal(laterBody.restarting, false);
+  assert.equal(laterBody.configuredMotd, "Oakridge SMP\nCozy survival");
+  assert.equal(laterBody.config.motdPendingRestart, true);
+  assert.deepEqual(rconCalls, []);
+  assert.equal(
+    await fs.promises.readFile(path.join(dataDir, ".pockets-selected-motd"), "utf8"),
+    "Oakridge SMP\nCozy survival\n"
+  );
+  assert.equal(
+    await fs.promises.readFile(path.join(dataDir, ".pockets-env-motd"), "utf8"),
+    "Env Default Realm\n"
+  );
+
+  // Save & restart triggers RCON stop
+  const saveRestart = await post("motd", { motd: "Castle Club\nSeason 2", restart: true }, auth);
+  assert.equal(saveRestart.status, 200);
+  const restartBody = await saveRestart.json();
+  assert.equal(restartBody.restarting, true);
+  assert.equal(restartBody.configuredMotd, "Castle Club\nSeason 2");
+  assert.deepEqual(rconCalls, ["stop"]);
+
+  // Once server restarts with new MOTD, pending restart clears
+  fakeMcMotd = "Castle Club\nSeason 2";
+  const afterRestart = await (await fetch(base + "status")).json();
+  assert.equal(afterRestart.config.motd, "Castle Club\nSeason 2");
+  assert.equal(afterRestart.config.motdPendingRestart, false);
+
+  // Empty MOTD clears the dashboard override (falls back to env/default)
+  rconOnline = false;
+  const resetRes = await post("motd", { motd: "   ", restart: true }, auth);
+  assert.equal(resetRes.status, 200);
+  const resetBody = await resetRes.json();
+  assert.equal(resetBody.restarting, false);
+  assert.equal(resetBody.configuredMotd, "Env Default Realm");
+  assert.equal(fs.existsSync(path.join(dataDir, ".pockets-selected-motd")), false);
+
+  // Changing MOTD env var supersedes a saved dashboard override
+  await fs.promises.writeFile(path.join(dataDir, ".pockets-selected-motd"), "Old Override\n", "utf8");
+  await fs.promises.writeFile(path.join(dataDir, ".pockets-env-motd"), "Old Env\n", "utf8");
+  const envOverrideApp = createApp({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir,
+    mcHost: "127.0.0.1",
+    mcPort: 1,
+    eula: "true",
+    motd: "New Env MOTD",
+    presenceIntervalMs: 0,
+  });
+  const envPort = (await envOverrideApp.start()).port;
+  t.after(() => envOverrideApp.stop());
+  const envStatus = await (await fetch(`http://127.0.0.1:${envPort}/api/status`)).json();
+  assert.equal(envStatus.config.configuredMotd, "New Env MOTD");
+  assert.equal(envStatus.config.motd, "New Env MOTD");
+});
+
+test("default Pockets Minecraft server-icon.png is a valid 64x64 PNG synced with docker-compose.yml", async (t) => {
+  const iconPath = path.join(__dirname, "brand", "server-icon.png");
+  const iconBytes = await fs.promises.readFile(iconPath);
+
+  // Valid PNG signature + 64x64 IHDR dimensions required by Minecraft Java Edition.
+  assert.ok(iconBytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])));
+  assert.equal(iconBytes.subarray(12, 16).toString("ascii"), "IHDR");
+  assert.equal(iconBytes.readUInt32BE(16), 64);
+  assert.equal(iconBytes.readUInt32BE(20), 64);
+  assert.ok(iconBytes.length < 32 * 1024);
+
+  // Embedded base64 in docker-compose.yml matches brand/server-icon.png byte-for-byte.
+  const composePath = path.resolve(__dirname, "..", "..", "docker-compose.yml");
+  const compose = await fs.promises.readFile(composePath, "utf8");
+  const blockMatch = compose.match(
+    /if \[ -z "\$\$\{ICON:-\}" \] && \[ ! -s \/data\/server-icon\.png \]; then([\s\S]*?)\n            fi/
+  );
+  assert.ok(blockMatch, "docker-compose.yml should install /data/server-icon.png");
+  const chunks = [...blockMatch[1].matchAll(/'([A-Za-z0-9+/=]+)'/g)].map((m) => m[1]);
+  assert.ok(chunks.length > 0);
+  const embedded = Buffer.from(chunks.join(""), "base64");
+  assert.ok(embedded.equals(iconBytes), "embedded server-icon.png base64 should match brand/server-icon.png");
+
+  // Entrypoint snippet installs icon when missing, preserves custom icons, and respects ICON env var.
+  const { execFileSync } = require("node:child_process");
+  const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "mc-icon-test-"));
+  t.after(() => fs.promises.rm(dataDir, { recursive: true, force: true }));
+  const snippet = blockMatch[0]
+    .replace(/\$\$/g, "$")
+    .replace(/\/data\//g, `${dataDir}/`);
+
+  execFileSync("/bin/sh", ["-c", snippet], { env: { PATH: process.env.PATH } });
+  const installed = await fs.promises.readFile(path.join(dataDir, "server-icon.png"));
+  assert.ok(installed.equals(iconBytes));
+
+  // Existing custom icon is preserved.
+  const custom = Buffer.from("custom-icon-bytes");
+  await fs.promises.writeFile(path.join(dataDir, "server-icon.png"), custom);
+  execFileSync("/bin/sh", ["-c", snippet], { env: { PATH: process.env.PATH } });
+  assert.ok((await fs.promises.readFile(path.join(dataDir, "server-icon.png"))).equals(custom));
+
+  // Setting ICON skips installing the default icon.
+  await fs.promises.rm(path.join(dataDir, "server-icon.png"));
+  execFileSync("/bin/sh", ["-c", snippet], { env: { PATH: process.env.PATH, ICON: "https://example.com/icon.png" } });
+  assert.equal(fs.existsSync(path.join(dataDir, "server-icon.png")), false);
 });
