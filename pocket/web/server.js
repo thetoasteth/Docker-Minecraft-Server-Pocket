@@ -10,7 +10,7 @@ const { pipeline } = require("node:stream/promises");
 const zlib = require("node:zlib");
 const { classifyProtocolPrefix, pingMinecraftServer, stripFormattingCodes } = require("./mc-protocol");
 const { normalizePlayerId, createSkinCache } = require("./avatars");
-const { sendRconCommand } = require("./rcon");
+const { sendRconCommand, commandFailed, noPlayerFound } = require("./rcon");
 const { CAMPFIRE_SVG, CAMPFIRE_CSS } = require("./campfire");
 const { zipDirectory } = require("./zip-export");
 const {
@@ -25,6 +25,8 @@ const {
   compareMcVersions,
   importWorldFromZip,
   listWorlds,
+  splitDimensions,
+  requireStandaloneWorld,
   deleteWorld,
   copyWorld,
   streamRequestToTempZip,
@@ -354,6 +356,55 @@ function normalizeMotdInput(raw) {
     }
   }
   return lines.join("\n");
+}
+
+const MAX_PLAYER_MESSAGE_LENGTH = 256;
+function normalizePlayerMessageInput(payload) {
+  const body = payload && typeof payload === "object" ? payload : {};
+  if (typeof body.message !== "string") {
+    throw new Error("Enter a message to send.");
+  }
+  const message = body.message
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/[\x00-\x1f\x7f]/g, "")
+    .trim();
+  if (!message) {
+    throw new Error("Enter a message to send.");
+  }
+  if (message.length > MAX_PLAYER_MESSAGE_LENGTH) {
+    throw new Error(`Messages can be at most ${MAX_PLAYER_MESSAGE_LENGTH} characters.`);
+  }
+  const target = body.target === undefined || body.target === null ? "" : String(body.target).trim();
+  if (target && !PLAYER_NAME_RE.test(target)) {
+    throw new Error("Minecraft usernames must be 1–16 letters, numbers, or underscores.");
+  }
+  const style =
+    body.style === undefined || body.style === null || body.style === ""
+      ? "chat"
+      : String(body.style).trim().toLowerCase();
+  if (style !== "chat" && style !== "banner") {
+    throw new Error("Message style must be chat or banner.");
+  }
+  return { message, target, style };
+}
+
+function buildPlayerMessageCommands({ message, target, style }) {
+  const selector = target || "@a";
+  const chatPayload = target
+    ? JSON.stringify([
+        { text: "[Server → you] ", color: "gray", italic: true },
+        { text: message, color: "gray", italic: true },
+      ])
+    : JSON.stringify([
+        { text: "[Server] ", color: "gold" },
+        { text: message, color: "white" },
+      ]);
+  const commands = [`tellraw ${selector} ${chatPayload}`];
+  if (style === "banner") {
+    commands.push(`title ${selector} subtitle ${JSON.stringify({ text: message, color: "white" })}`);
+    commands.push(`title ${selector} title ${JSON.stringify({ text: "Server", color: "gold" })}`);
+  }
+  return commands;
 }
 
 // Plain-language next step for common startup failures. The raw line is always shown next to it.
@@ -922,6 +973,21 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         <p id="players-last-seen" class="hint last-seen" hidden></p>
         <button id="players-invite-btn" class="copy-btn invite-btn" type="button" hidden><span aria-live="polite"></span></button>
       </div>
+      <form id="player-message-form" class="player-message-form admin-only" autocomplete="off" hidden>
+        <div class="player-msg-controls">
+          <select id="player-msg-target" class="setting-select" aria-label="Message recipient">
+            <option value="">To: Everyone</option>
+          </select>
+          <div class="msg-style-group" role="group" aria-label="Message style">
+            <button type="button" class="msg-style-btn" data-msg-style="chat" aria-pressed="true" title="Send to in-game chat">Chat</button>
+            <button type="button" class="msg-style-btn" data-msg-style="banner" aria-pressed="false" title="Show on screen and in chat">Banner</button>
+          </div>
+        </div>
+        <div class="inline-add-form">
+          <input id="player-msg-input" type="text" maxlength="${MAX_PLAYER_MESSAGE_LENGTH}" placeholder="Message everyone in chat…" aria-label="Message to send to players" required>
+          <button id="player-msg-btn" type="submit">Send</button>
+        </div>
+      </form>
     </section>` : "";
 
   return `<!doctype html>
@@ -2309,6 +2375,55 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     .is-down .hero-join .addr, .is-down .connect-box .addr { color: var(--muted); font-weight: 400; }
     .player-add { flex: none; padding: 4px 10px; font-size: 0.78rem; }
     #players-notice.visible { margin-bottom: 10px; }
+    .player-message-form {
+      display: grid;
+      gap: 8px;
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+    }
+    .player-message-form[hidden] { display: none; }
+    .player-msg-controls {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .player-msg-controls .setting-select {
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 100%;
+      font-size: 0.78rem;
+      padding: 4px 8px;
+    }
+    .msg-style-group {
+      display: inline-flex;
+      gap: 2px;
+      padding: 2px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-sm);
+    }
+    .msg-style-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      padding: 3px 9px;
+      border-radius: calc(var(--radius-sm) - 2px);
+      font-size: 0.76rem;
+      font-weight: 600;
+      min-height: 24px;
+    }
+    .msg-style-btn:hover:not(:disabled) {
+      color: var(--text);
+      background: rgba(255, 255, 255, 0.05);
+    }
+    .msg-style-btn[aria-pressed="true"] {
+      background: var(--brand-dim);
+      border-color: var(--brand-border);
+      color: var(--brand);
+    }
     .world-row .actions button.world-download,
     .world-row .actions button.world-datapacks { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 9px; background: transparent; border-color: transparent; color: var(--muted); }
     .world-row .actions button.world-download:hover,
@@ -2464,7 +2579,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     }
     @media (pointer: coarse) {
       button, .setting-select, .inline-add-form input, .inline-add-form button { min-height: 40px; }
-      .toggle-pill, button.link-btn, #refresh-btn { min-height: 40px; }
+      .toggle-pill, .msg-style-btn, button.link-btn, #refresh-btn { min-height: 40px; }
       .world-copy, .motd-edit-btn, .player-chip button, .world-row button.danger, .world-row .actions button.world-download { min-width: 40px; min-height: 40px; place-items: center; }
       .player-chip { padding: 0 0 0 12px; }
       .tunnel-details summary, .other-worlds summary { padding: 12px 0; }
@@ -2831,6 +2946,12 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       var playersCount = document.getElementById("players-count");
       var playersLastSeen = document.getElementById("players-last-seen");
       var playersInvite = document.getElementById("players-invite-btn");
+      var playersNotice = document.getElementById("players-notice");
+      var playerMsgForm = document.getElementById("player-message-form");
+      var playerMsgTarget = document.getElementById("player-msg-target");
+      var playerMsgInput = document.getElementById("player-msg-input");
+      var playerMsgBtn = document.getElementById("player-msg-btn");
+      var playerMsgStyleBtns = document.querySelectorAll("[data-msg-style]");
       var heroCard = document.getElementById("live-status-card");
       var heroJoin = document.getElementById("hero-join");
       var heroAddrEl = document.getElementById("hero-address");
@@ -2949,8 +3070,136 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         sendAccessUpdate({ action: "whitelist-add", player: addingPlayer }, [btn], function () {
           addingPlayer = "";
           (playersList.querySelector("[data-whitelist-add]") || refreshBtn).focus({ preventScroll: true });
-        }, document.getElementById("players-notice"), function () { addingPlayer = ""; });
+        }, playersNotice, function () { addingPlayer = ""; });
       });
+
+      var playerMsgStyle = "chat";
+      var lastMessageTargetsKey = "";
+      var sendingPlayerMsg = false;
+      var missingRecipient = false;
+
+      function syncPlayerMsgPlaceholder() {
+        if (!playerMsgInput) return;
+        var target = playerMsgTarget ? playerMsgTarget.value : "";
+        if (playerMsgStyle === "banner") {
+          playerMsgInput.placeholder = target ? "Show banner to " + target + "…" : "Announce on screen to everyone…";
+        } else {
+          playerMsgInput.placeholder = target ? "Whisper to " + target + "…" : "Message everyone in chat…";
+        }
+      }
+
+      function syncPlayerMsgTargets(players, total) {
+        if (!playerMsgForm) return;
+        var hasPlayers = total > 0;
+        playerMsgForm.hidden = !hasPlayers;
+        if (!playerMsgTarget) return;
+        var names = [];
+        var seen = new Set();
+        (players || []).forEach(function (p) {
+          if (!p || typeof p.name !== "string" || !/^[A-Za-z0-9_]{1,16}$/.test(p.name)) return;
+          var key = p.name.toLowerCase();
+          if (seen.has(key)) return;
+          seen.add(key);
+          names.push(p.name);
+        });
+        var nextKey = names.join("\\n");
+        if (nextKey !== lastMessageTargetsKey) {
+          var prevTarget = playerMsgTarget.value;
+          lastMessageTargetsKey = nextKey;
+          playerMsgTarget.textContent = "";
+          var allOpt = document.createElement("option");
+          allOpt.value = "";
+          allOpt.textContent = "To: Everyone";
+          playerMsgTarget.appendChild(allOpt);
+          names.forEach(function (name) {
+            var opt = document.createElement("option");
+            opt.value = name;
+            opt.textContent = "To: " + name;
+            playerMsgTarget.appendChild(opt);
+          });
+          // A status sample can omit an online player. Never widen a private draft's audience.
+          missingRecipient = Boolean(prevTarget && !names.includes(prevTarget));
+          if (missingRecipient) {
+            var missing = document.createElement("option");
+            missing.value = prevTarget;
+            missing.textContent = "To: " + prevTarget + " (unavailable)";
+            missing.disabled = true;
+            playerMsgTarget.appendChild(missing);
+          }
+          playerMsgTarget.value = prevTarget;
+          playerMsgBtn.disabled = sendingPlayerMsg || missingRecipient;
+          syncPlayerMsgPlaceholder();
+        }
+      }
+
+      playerMsgStyleBtns.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var nextStyle = btn.dataset.msgStyle === "banner" ? "banner" : "chat";
+          playerMsgStyle = nextStyle;
+          playerMsgStyleBtns.forEach(function (b) {
+            b.setAttribute("aria-pressed", b.dataset.msgStyle === nextStyle ? "true" : "false");
+          });
+          syncPlayerMsgPlaceholder();
+          if (playerMsgInput) playerMsgInput.focus({ preventScroll: true });
+        });
+      });
+
+      if (playerMsgTarget) {
+        playerMsgTarget.addEventListener("change", function () {
+          missingRecipient = false;
+          playerMsgBtn.disabled = sendingPlayerMsg;
+          syncPlayerMsgPlaceholder();
+        });
+      }
+
+      if (playerMsgForm) {
+        playerMsgForm.addEventListener("submit", function (e) {
+          e.preventDefault();
+          if (sendingPlayerMsg || missingRecipient || !playerMsgInput || !playerMsgTarget || playerMsgForm.hidden) return;
+          var text = playerMsgInput.value.replace(/[\\r\\n\\t]+/g, " ").trim();
+          if (!text) {
+            playerMsgInput.focus();
+            return;
+          }
+          var target = playerMsgTarget.value;
+          sendingPlayerMsg = true;
+          var controls = [playerMsgInput, playerMsgTarget, playerMsgBtn].concat(Array.prototype.slice.call(playerMsgStyleBtns));
+          controls.forEach(function (el) { if (el) el.disabled = true; });
+          if (playerMsgBtn) playerMsgBtn.textContent = "Sending…";
+          setInlineNotice(playersNotice, "", "");
+          fetch("/api/message", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({ message: text, target: target, style: playerMsgStyle }),
+          })
+            .then(function (res) {
+              return res.json().then(function (body) {
+                if (!res.ok) {
+                  handleLockedResponse(res.status);
+                  throw new Error((body && body.error) || "HTTP " + res.status);
+                }
+                return body;
+              });
+            })
+            .then(function (body) {
+              playerMsgInput.value = "";
+              if (body && body.message) {
+                var partial = body.style === "banner" && !body.bannerSent;
+                setInlineNotice(playersNotice, partial ? "warn" : "ok", body.message);
+              }
+            })
+            .catch(function (err) {
+              setInlineNotice(playersNotice, "err", err && err.message ? err.message : "Could not send message.");
+            })
+            .finally(function () {
+              sendingPlayerMsg = false;
+              controls.forEach(function (el) { if (el) el.disabled = false; });
+              playerMsgBtn.disabled = missingRecipient;
+              playerMsgBtn.textContent = "Send";
+              if (playerMsgForm && !playerMsgForm.hidden && playerMsgInput) playerMsgInput.focus({ preventScroll: true });
+            });
+        });
+      }
 
       var inviteAddress = "";
       var inviteLabel = playersInvite && playersInvite.querySelector("span");
@@ -3304,12 +3553,14 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           }
         }
         if (playersInvite) playersInvite.hidden = total !== 0;
+        syncPlayerMsgTargets(players, total);
       }
 
       function renderPlayersOffline(message, max) {
         if (playersList) playersList.textContent = "";
         if (playersLastSeen) playersLastSeen.hidden = true;
         if (playersInvite) playersInvite.hidden = true;
+        if (playerMsgForm) playerMsgForm.hidden = true;
         if (playersCount) {
           playersCount.textContent = "— / " + String(max || "—");
           playersCount.className = "badge neutral";
@@ -4637,11 +4888,14 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
             delBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7"/></svg>';
             delBtn.disabled = Boolean(busy);
             delBtn.addEventListener("click", async function () {
-              if (!(await askConfirm('Delete "' + w.name + '"?', "This permanently deletes the saved world and cannot be undone. Download a copy first if you might want it back.", "Delete world", "danger"))) {
+              var folders = w.splitFolders || [];
+              var linked = folders.length ? " This includes " + folders.join(" and ") + "." : "";
+              if (!(await askConfirm('Delete "' + w.name + '"?', "This permanently deletes the saved world and cannot be undone." + linked + " Download a copy first if you might want it back.", "Delete world", "danger"))) {
                 return;
               }
               delBtn.disabled = true;
-              fetch("/api/worlds/" + encodeURIComponent(w.name), { method: "DELETE" })
+              var query = folders.map(function (f) { return "dimension=" + encodeURIComponent(f); }).join("&");
+              fetch("/api/worlds/" + encodeURIComponent(w.name) + (query ? "?" + query : ""), { method: "DELETE" })
                 .then(function (res) {
                   handleLockedResponse(res.status);
                   return res.json().then(function (body) {
@@ -5871,8 +6125,37 @@ function createApp(options = {}) {
 
   async function writeFileAtomic(filePath, content) {
     const tmp = `${filePath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    await fs.promises.writeFile(tmp, content, "utf8");
-    await fs.promises.rename(tmp, filePath);
+    try {
+      await fs.promises.writeFile(tmp, content, "utf8");
+      await fs.promises.rename(tmp, filePath);
+    } catch (err) {
+      await fs.promises.rm(tmp, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  // The mc entrypoint wakes as soon as the pause marker disappears. Keep it
+  // in place across both writes, including when switching directly from play.
+  async function commitWorldSelection(before, level, version, generation = null) {
+    await fs.promises.mkdir(dataDir, { recursive: true });
+    await writeFileAtomic(envLevelFile, `${config.level}\n`);
+    if (generation) await writeFileAtomic(newWorldFile, generation);
+    else await fs.promises.rm(newWorldFile, { force: true });
+    const guard = !before.noWorld && version && version !== before.selected;
+    if (guard) await writeFileAtomic(noWorldFile, `${before.rememberedLevel}\n\n${version}\npending\n`);
+    try {
+      if (version) await writeFileAtomic(selectedVersionFile, version + "\n");
+      await writeFileAtomic(selectedLevelFile, level + "\n");
+    } catch (err) {
+      // If rollback itself fails, the guard still prevents a mismatched boot.
+      if (guard) {
+        await writeFileAtomic(selectedVersionFile, before.selected + "\n");
+        await fs.promises.rm(noWorldFile, { force: true });
+      }
+      throw err;
+    }
+    await fs.promises.rm(prevStartupLogFile, { force: true }).catch(() => {});
+    await fs.promises.rm(noWorldFile, { force: true });
   }
 
   async function tryTriggerRestart(label, actionVerb = "Switching to") {
@@ -5895,7 +6178,7 @@ function createApp(options = {}) {
   const exportsRoot = path.join(dataDir, ".world-exports");
   const pendingExports = new Map();
   let snapshotInProgress = false;
-  const rcon = (command, timeoutMs) =>
+  const rcon = async (command, timeoutMs) =>
     sendRcon({ host: rconHost, port: rconPort, password: rconPassword, command, ...(timeoutMs ? { timeoutMs } : {}) });
 
   async function getLiveDatapackState(worldName, versionState) {
@@ -5960,11 +6243,11 @@ function createApp(options = {}) {
   async function resumeSaving() {
     for (let attempt = 0; attempt < 5; attempt += 1) {
       try {
-        await rcon("save-on");
-        return true;
+        if (!commandFailed(await rcon("save-on"))) return true;
       } catch (_err) {
-        await new Promise((resolve) => setTimeout(resolve, 1000));
+        // Retry transient disconnects as well as command failures.
       }
+      if (attempt < 4) await new Promise((resolve) => setTimeout(resolve, 1000));
     }
     return false;
   }
@@ -5976,7 +6259,7 @@ function createApp(options = {}) {
     } catch (_err) {
       return;
     }
-    if (config.eulaAccepted && rconPassword) await resumeSaving();
+    if (config.eulaAccepted && rconPassword && !(await resumeSaving())) return;
     await fs.promises.rm(exportsRoot, { recursive: true, force: true }).catch(() => {});
   }
 
@@ -5991,30 +6274,66 @@ function createApp(options = {}) {
     }
   }
 
+  async function copyRunningWorld(source, dir, dimensions) {
+    const createdRoot = await fs.promises.mkdir(exportsRoot, { recursive: true });
+    let paused;
+    try {
+      paused = await rcon("save-off");
+    } catch (err) {
+      if (err.commandSent === false) {
+        // No command reached Minecraft. Don't leave a new recovery marker.
+        if (createdRoot) await fs.promises.rmdir(exportsRoot).catch(() => {});
+        throw new WorldImportError(502, "Could not reach Minecraft over RCON. Try again when the server is online.");
+      }
+      paused = null;
+    }
+    try {
+      const flushed = paused === null || commandFailed(paused)
+        ? null : await rcon("save-all flush", 60000).catch(() => null);
+      if (flushed === null || commandFailed(flushed)) {
+        throw new WorldImportError(502, "Minecraft could not confirm a safe save. Try again when the server is ready.");
+      }
+      const options = { recursive: true, filter: src => path.basename(src) !== "session.lock" };
+      await fs.promises.cp(source, dir, options);
+      for (const { dir: sibling, folder } of dimensions) {
+        await fs.promises.cp(path.join(sibling, folder), path.join(dir, folder), options);
+      }
+    } finally {
+      // A timeout can mean the command ran and its reply was lost.
+      if (!(await resumeSaving())) {
+        throw new WorldImportError(502, "Could not resume automatic saving. Restart the Minecraft server immediately.");
+      }
+    }
+  }
+
+  let exportRecovery;
   async function prepareExport(rawName) {
+    await exportRecovery;
     const name = validateWorldName(rawName);
+    await requireStandaloneWorld(dataDir, name);
     const source = path.join(dataDir, name);
     const level = await fs.promises.lstat(path.join(source, "level.dat")).catch(() => null);
     if (!level || !level.isFile()) throw new WorldImportError(404, `World "${name}" was not found.`);
     const token = crypto.randomBytes(24).toString("hex");
     const state = await getVersionState();
-    let dir = source;
-    let snapshot = false;
-    if (name === state.runningLevel && !state.noWorld && config.eulaAccepted && rconPassword) {
+    const snapshot = name === state.runningLevel && config.eulaAccepted;
+    const dir = snapshot ? path.join(exportsRoot, token) : source;
+    // Use the portable Java layout in downloads, including for split Paper saves.
+    const dimensions = await splitDimensions(dataDir, name);
+    for (const { folder } of dimensions) {
+      if (await fs.promises.lstat(path.join(source, folder)).catch(err => {
+        if (err.code !== "ENOENT") throw err;
+        return null;
+      })) {
+        throw new WorldImportError(409, `Found two copies of ${folder}. Resolve the duplicate before downloading.`);
+      }
+    }
+    if (snapshot) {
+      if (state.noWorld || !rconPassword) throw new WorldImportError(409, "Wait until the server can save this world before downloading.");
       if (snapshotInProgress) throw new WorldImportError(409, "Another download is being prepared. Try again in a moment.");
       snapshotInProgress = true;
-      dir = path.join(exportsRoot, token);
-      snapshot = true;
-      let paused = false;
       try {
-        // Pause saving only while copying, so the zip never mixes old and new chunks.
-        await fs.promises.mkdir(exportsRoot, { recursive: true });
-        paused = await rcon("save-off").then(() => true, () => false);
-        if (paused) await rcon("save-all flush", 60000).catch(() => {});
-        await fs.promises.cp(source, dir, {
-          recursive: true,
-          filter: (src) => path.basename(src) !== "session.lock",
-        });
+        await copyRunningWorld(source, dir, dimensions);
       } catch (err) {
         await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
         if (err && err.code === "ENOSPC") {
@@ -6022,15 +6341,12 @@ function createApp(options = {}) {
         }
         throw err;
       } finally {
-        if (paused && !(await resumeSaving())) {
-          console.error("Could not turn saving back on after preparing a download. Restart the Minecraft server.");
-        }
         snapshotInProgress = false;
       }
     }
     const timer = setTimeout(() => { dropExport(token).catch(() => {}); }, 5 * 60 * 1000);
     timer.unref();
-    pendingExports.set(token, { name, dir, snapshot, timer });
+    pendingExports.set(token, { name, dir, snapshot, timer, dimensions: snapshot ? [] : dimensions });
     return token;
   }
 
@@ -6743,13 +7059,7 @@ function createApp(options = {}) {
 
       if (autoMatchedWorld) {
         try {
-          await fs.promises.mkdir(dataDir, { recursive: true });
-          await writeFileAtomic(envLevelFile, `${config.level}\n`);
-          await writeFileAtomic(selectedVersionFile, `${wanted}\n`);
-          await writeFileAtomic(selectedLevelFile, `${autoMatchedWorld.name}\n`);
-          await fs.promises.rm(noWorldFile, { force: true }).catch(() => {});
-          await fs.promises.rm(newWorldFile, { force: true }).catch(() => {});
-          await fs.promises.rm(prevStartupLogFile, { force: true }).catch(() => {});
+          await commitWorldSelection(beforeState, autoMatchedWorld.name, wanted);
           await rememberVersionWorld(wanted, autoMatchedWorld.name);
         } catch (err) {
           sendJson(500, { error: `Could not switch version and world: ${err instanceof Error ? err.message : "unknown error"}` });
@@ -6785,16 +7095,15 @@ function createApp(options = {}) {
 
       try {
         await fs.promises.mkdir(dataDir, { recursive: true });
-        await writeFileAtomic(selectedVersionFile, `${wanted}\n`);
-        await fs.promises.rm(prevStartupLogFile, { force: true }).catch(() => {});
         if (incompatibleWorld) {
           await writeFileAtomic(
             noWorldFile,
             `${candidateLevel}\n${candidateMeta.mcVersion}\n${wanted}\n${mismatchKind}\n`
           );
-        } else {
-          await fs.promises.rm(noWorldFile, { force: true }).catch(() => {});
         }
+        await writeFileAtomic(selectedVersionFile, wanted + "\n");
+        await fs.promises.rm(prevStartupLogFile, { force: true }).catch(() => {});
+        if (!incompatibleWorld) await fs.promises.rm(noWorldFile, { force: true });
       } catch (err) {
         sendJson(500, { error: `Could not save the selected version: ${err instanceof Error ? err.message : "unknown error"}` });
         return;
@@ -7187,6 +7496,93 @@ function createApp(options = {}) {
       return;
     }
 
+    if (pathname === "/api/message") {
+      if (method !== "POST") {
+        req.resume();
+        sendJson(405, { error: "Method Not Allowed" });
+        return;
+      }
+      if (!isSameOriginWrite(req)) {
+        req.resume();
+        sendJson(403, { error: "Cross-origin requests are not allowed." });
+        return;
+      }
+      if (!requireUnlocked()) return;
+      if (!config.eulaAccepted || !rconPassword) {
+        req.resume();
+        sendJson(409, { error: "Accept the EULA and start the server first to message players." });
+        return;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse((await readSmallBody(req, MAX_SESSION_BODY_BYTES)) || "{}");
+      } catch (_err) {
+        sendJson(400, { error: "Invalid request." });
+        return;
+      }
+      let normalized;
+      try {
+        normalized = normalizePlayerMessageInput(parsed);
+      } catch (err) {
+        sendJson(400, { error: err instanceof Error ? err.message : "Invalid message." });
+        return;
+      }
+
+      const commands = buildPlayerMessageCommands(normalized);
+      let chatReply = "";
+      try {
+        chatReply = String((await rcon(commands[0])) || "").trim();
+      } catch (_err) {
+        sendJson(409, { error: "The Minecraft server must be online to message players." });
+        return;
+      }
+
+      if (noPlayerFound(chatReply)) {
+        sendJson(409, {
+          error: normalized.target
+            ? `${normalized.target} is no longer online.`
+            : "No players are online right now.",
+        });
+        return;
+      }
+
+      if (commandFailed(chatReply)) {
+        sendJson(502, { error: "Minecraft rejected the chat message. Check the server console." });
+        return;
+      }
+
+      let bannerSent = false;
+      if (normalized.style === "banner") {
+        try {
+          for (const cmd of commands.slice(1)) {
+            if (commandFailed(await rcon(cmd))) throw new Error("Minecraft rejected the banner.");
+          }
+          bannerSent = true;
+        } catch (_err) {
+          bannerSent = false;
+        }
+      }
+
+      const notice = normalized.target
+        ? bannerSent
+          ? `Shown on screen and sent to ${normalized.target}.`
+          : `Sent to ${normalized.target}.`
+        : bannerSent
+          ? "Shown on screen and sent to everyone."
+          : "Sent to everyone in chat.";
+
+      sendJson(200, {
+        ok: true,
+        target: normalized.target || null,
+        style: normalized.style,
+        bannerSent,
+        message: normalized.style === "banner" && !bannerSent
+          ? `Sent in chat to ${normalized.target || "everyone"}, but the banner failed.`
+          : notice,
+      });
+      return;
+    }
+
     if (pathname === "/api/worlds") {
       if (method === "GET" || method === "HEAD") {
         const versionState = await getVersionState();
@@ -7271,15 +7667,7 @@ function createApp(options = {}) {
 
       const beforeState = await getVersionState();
       try {
-        await fs.promises.mkdir(dataDir, { recursive: true });
-        await writeFileAtomic(envLevelFile, `${config.level}\n`);
-        await writeFileAtomic(newWorldFile, `${safeName}\n${levelType}\n${seed}\n`);
-        if (wantedVersion) {
-          await writeFileAtomic(selectedVersionFile, `${wantedVersion}\n`);
-        }
-        await writeFileAtomic(selectedLevelFile, `${safeName}\n`);
-        await fs.promises.rm(noWorldFile, { force: true }).catch(() => {});
-        await fs.promises.rm(prevStartupLogFile, { force: true }).catch(() => {});
+        await commitWorldSelection(beforeState, safeName, wantedVersion, `${safeName}\n${levelType}\n${seed}\n`);
       } catch (err) {
         sendJson(500, { error: `Could not queue new world: ${err instanceof Error ? err.message : "unknown error"}` });
         return;
@@ -7351,6 +7739,7 @@ function createApp(options = {}) {
             throw new WorldImportError(409, `An import for "${backupName}" is already in progress.`);
           }
         }
+        await requireStandaloneWorld(dataDir, safeName);
         const levelStat = await fs.promises.lstat(path.join(dataDir, safeName, "level.dat"));
         if (!levelStat.isFile()) {
           throw new WorldImportError(404, `World "${safeName}" was not found.`);
@@ -7421,15 +7810,7 @@ function createApp(options = {}) {
       }
 
       try {
-        await fs.promises.mkdir(dataDir, { recursive: true });
-        await writeFileAtomic(envLevelFile, `${config.level}\n`);
-        await fs.promises.rm(newWorldFile, { force: true }).catch(() => {});
-        await fs.promises.rm(noWorldFile, { force: true }).catch(() => {});
-        await fs.promises.rm(prevStartupLogFile, { force: true }).catch(() => {});
-        if (wantedVersion) {
-          await writeFileAtomic(selectedVersionFile, `${wantedVersion}\n`);
-        }
-        await writeFileAtomic(selectedLevelFile, `${safeName}\n`);
+        await commitWorldSelection(beforeState, safeName, wantedVersion);
       } catch (err) {
         sendJson(500, { error: `Could not switch world: ${err instanceof Error ? err.message : "unknown error"}` });
         return;
@@ -7626,7 +8007,7 @@ function createApp(options = {}) {
         "X-Content-Type-Options": "nosniff",
       });
       try {
-        await pipeline(Readable.from(zipDirectory(item.dir, item.name), { objectMode: false }), res);
+        await pipeline(Readable.from(zipDirectory(item.dir, item.name, item.dimensions), { objectMode: false }), res);
       } catch (_err) {
         // The browser went away or a file vanished: cut the connection so the download shows as failed, not complete.
         res.destroy();
@@ -8032,7 +8413,7 @@ function createApp(options = {}) {
 
       let rawName;
       try {
-        rawName = decodeURIComponent(pathname.slice("/api/worlds/".length));
+        rawName = decodeURIComponent(pathname.slice("/api/worlds/".length)).trim();
       } catch (_err) {
         sendCompressed(req, res, 400, "application/json; charset=utf-8", JSON.stringify({ error: "Invalid world name encoding." }));
         return;
@@ -8046,7 +8427,11 @@ function createApp(options = {}) {
         if (protectedSet.has(rawName) && rawName !== active) {
           throw new WorldImportError(409, `"${rawName}" is queued for the next start. Switch to another world first.`);
         }
-        const result = await deleteWorld(dataDir, rawName, active);
+        const folders = url.searchParams.getAll("dimension");
+        if (folders.some(folder => protectedSet.has(folder))) {
+          throw new WorldImportError(409, "A linked dimension is active or queued for the next start.");
+        }
+        const result = await deleteWorld(dataDir, rawName, active, folders);
         sendCompressed(req, res, 200, "application/json; charset=utf-8", JSON.stringify({ ok: true, ...result }));
       } catch (err) {
         const status = err instanceof WorldImportError ? err.statusCode : 500;
@@ -8311,7 +8696,7 @@ function createApp(options = {}) {
     });
 
     const addr = muxServer.address();
-    recoverExports().catch(() => {});
+    exportRecovery = recoverExports().catch(() => {});
     await loadLastSeen();
     if (config.eulaAccepted && presenceIntervalMs > 0) {
       // Keep session times and "last seen" accurate even when nobody has the dashboard open.
@@ -8372,4 +8757,6 @@ module.exports = {
   classifyHost,
   normalizeLanAddress,
   normalizeMotdInput,
+  normalizePlayerMessageInput,
+  buildPlayerMessageCommands,
 };

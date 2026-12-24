@@ -29,6 +29,8 @@ const {
   classifyHost,
   normalizeLanAddress,
   normalizeMotdInput,
+  normalizePlayerMessageInput,
+  buildPlayerMessageCommands,
 } = require("./server");
 const { sendRconCommand, encodePacket } = require("./rcon");
 const { createSkinCache, normalizePlayerId, isValidSkinPng } = require("./avatars");
@@ -1282,7 +1284,8 @@ test("RCON client logs in and sends a command, rejecting bad passwords", async (
         if (type === 3) {
           socket.write(encodePacket(body === "good-pw" ? id : -1, 2, ""));
         } else if (type === 2) {
-          socket.write(encodePacket(id, 0, `ran ${body}`));
+          if (body === "save-off" || body === "stop") socket.end();
+          else socket.write(encodePacket(id, 0, `ran ${body}`));
         }
       }
     });
@@ -1293,9 +1296,14 @@ test("RCON client logs in and sends a command, rejecting bad passwords", async (
     const reply = await sendRconCommand({ host: "127.0.0.1", port, password: "good-pw", command: "list" });
     assert.equal(reply, "ran list");
     assert.deepEqual(received.map((p) => p.type), [3, 2]);
+    const connection = { host: "127.0.0.1", port, password: "good-pw" };
+    await assert.rejects(sendRconCommand({ ...connection, command: "save-off" }), {
+      message: /before the command reply/, commandSent: true,
+    });
+    assert.equal(await sendRconCommand({ ...connection, command: "stop" }), "");
     await assert.rejects(
       () => sendRconCommand({ host: "127.0.0.1", port, password: "bad-pw", command: "stop" }),
-      /login failed/
+      { message: /login failed/, commandSent: false }
     );
   } finally {
     await new Promise((r) => server.close(r));
@@ -2319,6 +2327,29 @@ test("datapack helpers validate pack.mcmeta, auto-unwrap nested zips, warn on mi
   assert.equal(fs.existsSync(path.join(dataDir, "world", "datapacks", "legacy.zip")), false);
 });
 
+test("datapack log capture ignores successful toggle messages but keeps real diagnostics", () => {
+  const confirmations = [
+    "[15:18:52] [Server thread/INFO]: System chat: [Rcon: Disabling data pack [file/smoke.zip (world)]]",
+    "[15:18:53] [Server thread/INFO]: System chat: [Rcon: Enabling data pack [file/smoke.zip (world)]]",
+    "[15:18:54] [Server thread/INFO]: [Rcon: Enabled data pack [file/other.zip (world)]]",
+    "Disabled data pack [file/other.zip (world)]",
+  ];
+  assert.deepEqual(parseDatapackLogErrors(confirmations.join("\n")), []);
+  const errors = parseDatapackLogErrors([
+    ...confirmations,
+    "[15:18:55] [Server thread/WARN]: Data pack smoke.zip has incompatible metadata",
+    "[15:18:56] [Server thread/INFO]: Failed to load function smoke:broken",
+    "[15:18:56] [Server thread/INFO]: Enabling data pack [file/broken.zip (world)] failed",
+    "[15:18:57] [Server thread/ERROR]: Failed to reload data packs",
+  ].join("\n"));
+  assert.deepEqual(errors, [
+    "Data pack smoke.zip has incompatible metadata",
+    "Failed to load function smoke:broken",
+    "Enabling data pack [file/broken.zip (world)] failed",
+    "Failed to reload data packs",
+  ]);
+});
+
 test("unlocked dashboard manages datapacks via API with live RCON reload, toggle, copy, download, and log errors", async (t) => {
   const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "mc-dp-api-"));
   t.after(() => fs.promises.rm(dataDir, { recursive: true, force: true }));
@@ -2381,6 +2412,9 @@ test("unlocked dashboard manages datapacks via API with live RCON reload, toggle
       const m = command.match(/^datapack (enable|disable) "file\/(.+)"$/);
       if (m) {
         const [, op, name] = m;
+        const action = op === "disable" ? "Disabling" : "Enabling";
+        await fs.promises.appendFile(latestLog,
+          `[10:01:01] [Server thread/INFO]: System chat: [Rcon: ${action} data pack [file/${name} (world)]]\n`);
         if (op === "disable") {
           enabledPacks.delete(name);
           availablePacks.add(name);
@@ -2474,7 +2508,9 @@ test("unlocked dashboard manages datapacks via API with live RCON reload, toggle
     body: JSON.stringify({ enabled: false }),
   });
   assert.equal(disRes.status, 200);
-  assert.equal((await disRes.json()).enabled, false);
+  const disabled = await disRes.json();
+  assert.equal(disabled.enabled, false);
+  assert.deepEqual(disabled.reloadErrors, []);
   assert.ok(rconCommands.includes('datapack disable "file/ai-pack.zip"'));
 
   const enRes = await fetch(base + "worlds/world/datapacks/ai-pack.zip/toggle", {
@@ -2483,7 +2519,9 @@ test("unlocked dashboard manages datapacks via API with live RCON reload, toggle
     body: JSON.stringify({ enabled: true }),
   });
   assert.equal(enRes.status, 200);
-  assert.equal((await enRes.json()).enabled, true);
+  const enabled = await enRes.json();
+  assert.equal(enabled.enabled, true);
+  assert.deepEqual(enabled.reloadErrors, []);
 
   // Copy datapack to inactive world
   const copyRes = await fetch(base + "worlds/world/datapacks/ai-pack.zip/copy", {
@@ -2566,4 +2604,512 @@ test("docker-compose.yml and Containerfiles use fully qualified image names for 
       );
     }
   }
+});
+
+test("normalizePlayerMessageInput and buildPlayerMessageCommands sanitize input and build safe RCON commands", () => {
+  assert.deepEqual(normalizePlayerMessageInput({ message: "  Restarting\nin\t1 minute!\x07  " }), {
+    message: "Restarting in 1 minute!",
+    target: "",
+    style: "chat",
+  });
+  assert.deepEqual(
+    normalizePlayerMessageInput({ message: "Check spawn", target: " Steve_1 ", style: "BANNER" }),
+    { message: "Check spawn", target: "Steve_1", style: "banner" }
+  );
+
+  assert.throws(() => normalizePlayerMessageInput({ message: "   " }), /Enter a message/);
+  assert.throws(() => normalizePlayerMessageInput({ message: 123 }), /Enter a message/);
+  assert.throws(() => normalizePlayerMessageInput({ message: "a".repeat(257) }), /at most 256/);
+  assert.throws(() => normalizePlayerMessageInput({ message: "hi", target: "@a" }), /1–16/);
+  assert.throws(() => normalizePlayerMessageInput({ message: "hi", target: "Steve; stop" }), /1–16/);
+  assert.throws(() => normalizePlayerMessageInput({ message: "hi", style: "actionbar" }), /chat or banner/);
+
+  const broadcastCmds = buildPlayerMessageCommands({ message: "Hey @e \"all\"", target: "", style: "chat" });
+  assert.equal(broadcastCmds.length, 1);
+  assert.ok(broadcastCmds[0].startsWith("tellraw @a "));
+  assert.deepEqual(JSON.parse(broadcastCmds[0].slice("tellraw @a ".length)), [
+    { text: "[Server] ", color: "gold" },
+    { text: 'Hey @e "all"', color: "white" },
+  ]);
+
+  const whisperCmds = buildPlayerMessageCommands({ message: "Dinner is ready", target: "Alex", style: "chat" });
+  assert.equal(whisperCmds.length, 1);
+  assert.ok(whisperCmds[0].startsWith("tellraw Alex "));
+  assert.deepEqual(JSON.parse(whisperCmds[0].slice("tellraw Alex ".length)), [
+    { text: "[Server → you] ", color: "gray", italic: true },
+    { text: "Dinner is ready", color: "gray", italic: true },
+  ]);
+
+  const bannerCmds = buildPlayerMessageCommands({ message: "Switching worlds soon", target: "", style: "banner" });
+  assert.equal(bannerCmds.length, 3);
+  assert.ok(bannerCmds[0].startsWith("tellraw @a "));
+  assert.equal(
+    bannerCmds[1],
+    `title @a subtitle ${JSON.stringify({ text: "Switching worlds soon", color: "white" })}`
+  );
+  assert.equal(
+    bannerCmds[2],
+    `title @a title ${JSON.stringify({ text: "Server", color: "gold" })}`
+  );
+});
+
+test("unlocked dashboard sends chat and banner messages to players via /api/message", async (t) => {
+  const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "mc-msg-"));
+  const rconCalls = [];
+  let rconMode = "ok";
+
+  const app = createApp({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir,
+    mcHost: "127.0.0.1",
+    mcPort: 1,
+    eula: "true",
+    dashboardPassword: "secret",
+    rconPassword: "rcon-secret",
+    presenceIntervalMs: 0,
+    sendRcon: async ({ command }) => {
+      if (rconMode === "offline") throw new Error("ECONNREFUSED");
+      rconCalls.push(command);
+      if (rconMode === "no-players" && command.startsWith("tellraw ")) {
+        return "No player was found";
+      }
+      if (rconMode === "title-fail" && command.startsWith("title ")) {
+        throw new Error("Unknown command: title");
+      }
+      return "";
+    },
+  });
+  const { port } = await app.start();
+  t.after(async () => {
+    await app.stop();
+    await fs.promises.rm(dataDir, { recursive: true, force: true });
+  });
+
+  const origin = `http://127.0.0.1:${port}`;
+
+  // Method check, cross-origin check, and locked auth check.
+  const getRes = await fetch(`${origin}/api/message`);
+  assert.equal(getRes.status, 405);
+
+  const crossOriginRes = await fetch(`${origin}/api/message`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: "https://evil.example" },
+    body: JSON.stringify({ message: "hi" }),
+  });
+  assert.equal(crossOriginRes.status, 403);
+
+  const lockedRes = await fetch(`${origin}/api/message`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: origin },
+    body: JSON.stringify({ message: "hi" }),
+  });
+  assert.equal(lockedRes.status, 401);
+
+  // Unlock dashboard session.
+  const login = await fetch(`${origin}/api/session`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: origin },
+    body: JSON.stringify({ password: "secret" }),
+  });
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get("set-cookie").split(";")[0];
+  const headers = { "Content-Type": "application/json", Origin: origin, Cookie: cookie };
+  const postMessage = (body) =>
+    fetch(`${origin}/api/message`, { method: "POST", headers, body: JSON.stringify(body) });
+
+  // Dashboard HTML includes the hidden admin-only message composer and valid inline script.
+  const html = await (await fetch(`${origin}/`, { headers: { Cookie: cookie } })).text();
+  assert.match(html, /id="player-message-form"[^>]*class="player-message-form admin-only"[^>]*hidden/);
+  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, "dashboard should include inline script");
+  assert.doesNotThrow(() => new Function(scriptMatch[1]));
+
+  // Validation errors.
+  assert.equal((await postMessage({ message: "   " })).status, 400);
+  assert.equal((await postMessage({ message: "hello", target: "bad name!" })).status, 400);
+  assert.equal((await postMessage({ message: "hello", style: "popup" })).status, 400);
+
+  // Broadcast chat to everyone.
+  const broadcast = await postMessage({ message: "Restarting in 1 min" });
+  assert.equal(broadcast.status, 200);
+  const broadcastBody = await broadcast.json();
+  assert.equal(broadcastBody.ok, true);
+  assert.equal(broadcastBody.target, null);
+  assert.equal(broadcastBody.style, "chat");
+  assert.equal(broadcastBody.bannerSent, false);
+  assert.equal(broadcastBody.message, "Sent to everyone in chat.");
+
+  // Whisper to a specific player.
+  const whisper = await postMessage({ message: "Come to spawn", target: "Steve", style: "chat" });
+  assert.equal(whisper.status, 200);
+  const whisperBody = await whisper.json();
+  assert.equal(whisperBody.target, "Steve");
+  assert.equal(whisperBody.message, "Sent to Steve.");
+
+  // Banner announcement to everyone (chat + subtitle + title).
+  const banner = await postMessage({ message: "World switch in 30s", style: "banner" });
+  assert.equal(banner.status, 200);
+  const bannerBody = await banner.json();
+  assert.equal(bannerBody.style, "banner");
+  assert.equal(bannerBody.bannerSent, true);
+  assert.equal(bannerBody.message, "Shown on screen and sent to everyone.");
+
+  // Banner to one player when title command fails still succeeds with chat notice.
+  rconMode = "title-fail";
+  const partialBanner = await postMessage({ message: "Heads up", target: "Alex", style: "banner" });
+  assert.equal(partialBanner.status, 200);
+  const partialBody = await partialBanner.json();
+  assert.equal(partialBody.bannerSent, false);
+  assert.equal(partialBody.message, "Sent in chat to Alex, but the banner failed.");
+
+  // No matching players online returns 409 and skips title commands.
+  rconMode = "no-players";
+  const countBeforeEmpty = rconCalls.length;
+  const emptyBroadcast = await postMessage({ message: "Anyone there?", style: "banner" });
+  assert.equal(emptyBroadcast.status, 409);
+  assert.match((await emptyBroadcast.json()).error, /No players are online/);
+  assert.equal(rconCalls.length, countBeforeEmpty + 1);
+
+  const missingPlayer = await postMessage({ message: "Hey", target: "GhostUser" });
+  assert.equal(missingPlayer.status, 409);
+  assert.match((await missingPlayer.json()).error, /GhostUser is no longer online/);
+
+  // Server RCON offline returns 409.
+  rconMode = "offline";
+  const offlineRes = await postMessage({ message: "Hello" });
+  assert.equal(offlineRes.status, 409);
+  assert.match((await offlineRes.json()).error, /must be online/);
+
+  assert.equal(rconCalls.filter((c) => c.startsWith("tellraw ")).length, 6);
+  assert.equal(rconCalls.filter((c) => c.startsWith("title @a subtitle ")).length, 1);
+  assert.equal(rconCalls.filter((c) => c.startsWith("title @a title ")).length, 1);
+});
+
+async function temporaryDashboard(t, options = {}) {
+  const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "mc-regression-"));
+  t.after(() => fs.promises.rm(dataDir, { recursive: true, force: true }));
+  const app = createApp({
+    host: "127.0.0.1", port: 0, dataDir, mcHost: "127.0.0.1", mcPort: 1,
+    eula: "true", dashboardPassword: "pw", rconPassword: "r", presenceIntervalMs: 0,
+    sendRcon: async () => "", ...options,
+  });
+  const { port } = await app.start();
+  t.after(() => app.stop());
+  const origin = "http://127.0.0.1:" + port;
+  const headers = { "Content-Type": "application/json", Origin: origin };
+  const request = (url, method = "GET", body) =>
+    fetch(origin + url, { method, headers, body: JSON.stringify(body) });
+  const login = await request("/api/session", "POST", { password: "pw" });
+  assert.equal(login.status, 200);
+  headers.Cookie = login.headers.get("set-cookie").split(";")[0];
+  const write = async (file, content) => {
+    const dest = path.join(dataDir, file);
+    await fs.promises.mkdir(path.dirname(dest), { recursive: true });
+    await fs.promises.writeFile(dest, content);
+  };
+  return { dataDir, request, write };
+}
+
+test("a player refresh never turns a private draft into a broadcast", async () => {
+  const html = renderDashboardHtml({ eulaAccepted: true }, "192.168.1.12:8080", { unlocked: true });
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  // Exercise the actual inline handlers, including keyboard submission while Send is disabled.
+  const composer = script.slice(script.indexOf("var playerMsgStyle ="), script.indexOf("var inviteAddress ="));
+  const events = { addEventListener(name, callback) { this[name] = callback; } };
+  const form = { ...events };
+  const target = {
+    ...events, options: [], value: "",
+    set textContent(_) { this.options = []; this.value = ""; },
+    appendChild(option) { this.options.push(option); },
+  };
+  const input = { value: "", focus() {} };
+  const button = {};
+  const sent = [];
+  const context = {
+    window: { isSecureContext: false }, crypto: {}, document: { createElement: () => ({}) },
+    playerMsgTarget: target, playerMsgInput: input, playerMsgBtn: button, playerMsgForm: form,
+    playerMsgStyleBtns: [], playersNotice: {}, setInlineNotice() {},
+    fetch: async (url, opts) => {
+      sent.push(JSON.parse(opts.body));
+      return { ok: true, json: async () => ({}) };
+    },
+  };
+  require("node:vm").runInNewContext(composer, context);
+  const poll = (...names) => context.syncPlayerMsgTargets(names.map(name => ({ name })), names.length);
+  poll("Alex", "Steve");
+  target.value = "Alex";
+  target.change();
+  input.value = "private draft";
+  poll("Steve");
+  assert.equal(target.value, "Alex");
+  assert.ok(target.options.some(o => o.value === "Alex" && o.disabled));
+  assert.equal(button.disabled, true);
+  form.submit({ preventDefault() {} });
+  assert.deepEqual(sent, []);
+  assert.equal(input.value, "private draft");
+  poll();
+  poll("Alex");
+  assert.equal(target.value, "Alex");
+  assert.equal(button.disabled, false);
+  poll("Steve");
+  target.value = "Steve";
+  target.change();
+  assert.equal(button.disabled, false);
+  form.submit({ preventDefault() {} });
+  assert.deepEqual(sent, [{ message: "private draft", target: "Steve", style: "chat" }]);
+});
+
+test("RCON error packets never count as delivered chat or banners", async t => {
+  const calls = [];
+  let replies;
+  const { request } = await temporaryDashboard(t, {
+    sendRcon: async ({ command }) => { calls.push(command); return replies.shift(); },
+  });
+  const send = () => request("/api/message", "POST", { target: "Alex", message: "Hi", style: "banner" });
+  for (const error of ["Unknown or incomplete command", "Incorrect argument for command", "You do not have permission"]) {
+    calls.length = 0;
+    replies = [error];
+    const res = await send();
+    assert.equal(res.status, 502);
+    assert.ok((await res.json()).error);
+    assert.equal(calls.length, 1);
+  }
+  for (const sequence of [["", "Unknown command: title"], ["", "Subtitle sent", "No player was found"]]) {
+    calls.length = 0;
+    replies = [...sequence];
+    const result = await (await send()).json();
+    assert.equal(result.bannerSent, false);
+    assert.match(result.message, /chat.*banner failed/);
+    assert.equal(calls.length, sequence.length);
+  }
+});
+
+test("a failed world selection keeps the upgrade pause in place until a successful retry", async t => {
+  const { dataDir, request, write } = await temporaryDashboard(t, { version: "1.21.4,1.20.4" });
+  await write("old/level.dat", buildTestLevelDat({ versionName: "1.20.4" }));
+  await write("next/level.dat", buildTestLevelDat());
+  await write(".pockets-selected-level", "old");
+  await write(".pockets-selected-version", "1.21.4");
+  await write(".pockets-running-level", "");
+  const marker = "old\n1.20.4\n1.21.4\nolder\n";
+  await write(".pockets-no-world", marker);
+  const select = () => request("/api/worlds/select", "POST", {
+    name: "next", version: "1.21.4",
+    preview: { target: "1.21.4", saved: "1.21.4", activeLevel: "", paused: true },
+  });
+  const rename = fs.promises.rename;
+  const mock = t.mock.method(fs.promises, "rename", async (from, to) => {
+    if (to === path.join(dataDir, ".pockets-selected-level")) throw new Error("disk full");
+    return rename(from, to);
+  });
+  assert.equal((await select()).status, 500);
+  assert.equal(await fs.promises.readFile(path.join(dataDir, ".pockets-no-world"), "utf8"), marker);
+  const state = await (await request("/api/version")).json();
+  assert.equal(state.noWorld, true);
+  assert.equal(state.rememberedLevel, "old");
+  mock.mock.restore();
+  assert.equal((await select()).status, 200);
+  assert.equal(fs.existsSync(path.join(dataDir, ".pockets-no-world")), false);
+  assert.equal((await (await request("/api/version")).json()).selectedLevel, "next");
+});
+
+test("a failed direct version and world change restores the prior selection without stopping Minecraft", async t => {
+  const commands = [];
+  const { dataDir, request, write } = await temporaryDashboard(t, {
+    version: "1.20.4,1.21.4",
+    sendRcon: async ({ command }) => commands.push(command),
+  });
+  await write("world/level.dat", buildTestLevelDat({ versionName: "1.20.4" }));
+  await write("next/level.dat", buildTestLevelDat());
+  const rename = fs.promises.rename;
+  let guarded = false;
+  t.mock.method(fs.promises, "rename", async (from, to) => {
+    if (to === path.join(dataDir, ".pockets-selected-level")) {
+      guarded = fs.existsSync(path.join(dataDir, ".pockets-no-world"));
+      throw new Error("disk full");
+    }
+    return rename(from, to);
+  });
+  const result = await request("/api/worlds/select", "POST", { name: "next", version: "1.21.4" });
+  assert.equal(result.status, 500);
+  assert.equal(guarded, true);
+  assert.deepEqual(commands, []);
+  const state = await (await request("/api/version")).json();
+  assert.equal(state.selected, "1.20.4");
+  assert.equal(state.selectedLevel, "world");
+  assert.equal(state.noWorld, false);
+});
+
+test("offline active downloads report an unreachable server without a false autosave alarm", async t => {
+  // Reserve and release a local port to exercise a real RCON connection refusal.
+  const server = net.createServer();
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const rconPort = server.address().port;
+  const commands = [];
+  const { request, write, dataDir } = await temporaryDashboard(t, {
+    rconPort,
+    sendRcon: options => {
+      commands.push(options.command);
+      return sendRconCommand(options);
+    },
+  });
+  await new Promise(resolve => server.close(resolve));
+  await write("world/level.dat", buildTestLevelDat());
+  const res = await request("/api/worlds/world/export", "POST");
+  assert.equal(res.status, 502);
+  const body = await res.json();
+  assert.equal(body.url, undefined);
+  assert.match(body.error, /online|unreachable|reach Minecraft/i);
+  assert.doesNotMatch(body.error, /restart|resume automatic saving/i);
+  assert.deepEqual(commands, ["save-off"]);
+  assert.equal(fs.existsSync(path.join(dataDir, ".world-exports")), false);
+});
+
+test("active exports fail closed on save errors, resume saving and release the snapshot lock", async t => {
+  let failure;
+  const commands = [];
+  const { request, write } = await temporaryDashboard(t, {
+    sendRcon: async ({ command }) => {
+      commands.push(command);
+      if (command === failure.command) {
+        if (failure.reply) return failure.reply;
+        throw new Error("timeout");
+      }
+      return "";
+    },
+  });
+  await write("world/level.dat", buildTestLevelDat());
+  const download = () => request("/api/worlds/world/export", "POST");
+  for (failure of [
+    { command: "save-off" }, { command: "save-all flush" },
+    { command: "save-off", reply: "Unknown command" },
+    { command: "save-all flush", reply: "Saving failed" },
+    { command: "save-all flush", reply: "Could not save the game" },
+  ]) {
+    commands.length = 0;
+    const res = await download();
+    assert.equal(res.status, 502);
+    assert.equal((await res.json()).url, undefined);
+    assert.deepEqual(commands, failure.command === "save-off"
+      ? ["save-off", "save-on"] : ["save-off", "save-all flush", "save-on"]);
+  }
+  failure = {};
+  assert.equal((await download()).status, 200);
+});
+
+test("a damaged region, bad declared length or invalid empty file never publishes an imported world", async t => {
+  const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "mc-crc-"));
+  t.after(() => fs.promises.rm(dataDir, { recursive: true, force: true }));
+  const zipPath = path.join(dataDir, "save.zip");
+  for (const kind of ["stored", "deflated", "length", "empty"]) {
+    const zip = buildTestZip([
+      { name: "save/level.dat", data: buildTestLevelDat() },
+      { name: "save/region/r.0.0.mca", data: kind === "empty" ? "" : "region contents", deflate: kind === "deflated" },
+    ]);
+    const central = zip.lastIndexOf(Buffer.from([0x50, 0x4b, 1, 2]));
+    if (kind === "stored") zip[zip.indexOf("region contents")] ^= 1;
+    else if (kind === "length") zip[central + 24] ^= 1;
+    else zip[central + 16] ^= 1;
+    await fs.promises.writeFile(zipPath, zip);
+    await assert.rejects(importWorldFromZip({ dataDir, zipPath, worldName: kind }),
+      err => err.statusCode === 400 && /CRC/.test(err.message));
+    assert.equal(fs.existsSync(path.join(dataDir, kind)), false);
+    assert.deepEqual(await fs.promises.readdir(path.join(dataDir, ".world-imports")), []);
+  }
+});
+
+test("split Paper dimensions stay with their overworld across selection, backups, downloads and deletion", async t => {
+  const { dataDir, request, write } = await temporaryDashboard(t, { type: "PAPER", version: "1.21.4" });
+  const dimensions = [["_nether", "DIM-1"], ["_the_end", "DIM1"]];
+  const level = buildTestLevelDat();
+  await write("world/level.dat", level);
+  for (const [suffix, folder] of dimensions) {
+    await write("world" + suffix + "/level.dat", level);
+    await write("world" + suffix + "/session.lock", "lock");
+    await write("world" + suffix + "/" + folder + "/region/r.0.0.mca", folder);
+  }
+  await write("other/level.dat", level);
+  await write("other_nether/level.dat", level);
+  await write("other_nether/region/r.0.0.mca", "independent overworld");
+  await write("other_nether/DIM-1/region/r.0.0.mca", "independent nether");
+  const { worlds } = await (await request("/api/worlds")).json();
+  assert.deepEqual(worlds.map(w => w.name).sort(), ["other", "other_nether", "world"]);
+  const main = worlds.find(w => w.name === "world");
+  assert.equal(main.hasEnd && main.hasNether && main.active, true);
+  assert.deepEqual(main.splitFolders, ["world_nether", "world_the_end"]);
+  assert.ok(main.sizeBytes >= 3 * level.length);
+  for (const name of main.splitFolders) {
+    assert.equal((await request("/api/worlds/" + name, "DELETE")).status, 409);
+    assert.equal((await request("/api/worlds/" + name + "/export", "POST")).status, 409);
+    assert.equal((await request("/api/worlds/select", "POST", { name })).status, 409);
+  }
+  await write("taken_the_end/level.dat", "independent");
+  await assert.rejects(copyWorld(dataDir, "world", "taken"), /already exists/);
+  assert.equal(fs.existsSync(path.join(dataDir, "taken_nether")), false);
+  assert.equal(await fs.promises.readFile(path.join(dataDir, "taken_the_end/level.dat"), "utf8"), "independent");
+  await write(".pockets-running-level", "other");
+  await write(".pockets-selected-level", "other");
+  const selected = await request("/api/worlds/select", "POST", { name: "world", backupName: "backup" });
+  assert.equal(selected.status, 200);
+  for (const [suffix, folder] of dimensions) {
+    const dir = path.join(dataDir, "backup" + suffix);
+    assert.ok((await fs.promises.readFile(path.join(dir, "level.dat"))).equals(level));
+    assert.equal(fs.existsSync(path.join(dir, "session.lock")), false);
+    assert.equal(await fs.promises.readFile(path.join(dir, folder, "region/r.0.0.mca"), "utf8"), folder);
+  }
+  await write(".pockets-running-level", "world");
+  for (const name of ["world", "backup"]) {
+    const { url } = await (await request("/api/worlds/" + name + "/export", "POST")).json();
+    const res = await request(url);
+    const zipPath = path.join(dataDir, name + ".zip");
+    await fs.promises.writeFile(zipPath, Buffer.from(await res.arrayBuffer()));
+    const worldName = name + "-restored";
+    await importWorldFromZip({ zipPath, dataDir, worldName });
+    for (const [, folder] of dimensions) {
+      assert.equal(await fs.promises.readFile(path.join(dataDir, worldName, folder, "region/r.0.0.mca"), "utf8"), folder);
+    }
+  }
+  assert.equal((await request("/api/worlds/backup", "DELETE")).status, 409);
+  const query = "?dimension=backup_nether&dimension=backup_the_end";
+  assert.equal((await request("/api/worlds/backup" + query, "DELETE")).status, 200);
+  for (const suffix of ["", "_nether", "_the_end"]) {
+    assert.equal(fs.existsSync(path.join(dataDir, "backup" + suffix)), false);
+    assert.equal(fs.existsSync(path.join(dataDir, "world" + suffix)), true);
+  }
+});
+
+test("datapack replacement preserves the previous ZIP or directory on copy and publish failures", async t => {
+  const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "mc-datapack-copy-"));
+  t.after(() => fs.promises.rm(dataDir, { recursive: true, force: true }));
+  for (const name of ["src", "dst"]) {
+    const dir = path.join(dataDir, name);
+    await fs.promises.mkdir(path.join(dir, "datapacks", "pack"), { recursive: true });
+    await fs.promises.writeFile(path.join(dir, "level.dat"), buildTestLevelDat());
+    for (const file of ["pack.zip", "pack/pack.mcmeta"]) {
+      await fs.promises.writeFile(path.join(dir, "datapacks", file), name);
+    }
+  }
+  for (const packName of ["pack.zip", "pack"]) {
+    const copy = () => copyWorldDatapack({ dataDir, sourceWorld: "src", targetWorld: "dst", packName, overwrite: true });
+    const dest = path.join(dataDir, "dst", "datapacks", packName);
+    const read = () => fs.promises.readFile(packName === "pack" ? path.join(dest, "pack.mcmeta") : dest, "utf8");
+    const mock = t.mock.method(fs.promises, packName === "pack" ? "cp" : "copyFile", async () => {
+      throw new Error("disk full");
+    });
+    await assert.rejects(copy(), /disk full/);
+    mock.mock.restore();
+    assert.equal(await read(), "dst");
+    const rename = fs.promises.rename;
+    const publish = t.mock.method(fs.promises, "rename", async (from, to) => {
+      if (to === dest && path.basename(from) === "new") throw new Error("publish failed");
+      return rename(from, to);
+    });
+    await assert.rejects(copy(), /publish failed/);
+    publish.mock.restore();
+    assert.equal(await read(), "dst");
+    await copy();
+    assert.equal(await read(), "src");
+  }
+  assert.deepEqual((await fs.promises.readdir(dataDir)).sort(), ["dst", "src"]);
 });

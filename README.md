@@ -23,9 +23,10 @@ Includes a local web dashboard for monitoring server status, managing worlds and
 On top of the upstream [`itzg/docker-minecraft-server`](https://github.com/itzg/docker-minecraft-server) image, this Pocket adds:
 
 - **Web dashboard:** Displays your server's name (from `MOTD`), live status, join addresses, startup progress, and suggested fixes if the server fails to start. Status, join addresses, and online players are visible on your local network (or Tailscale); **Manage** (`DASHBOARD_PASSWORD`) unlocks administrative controls.
-- **Online players & settings:** Lists online players with Minecraft skin avatars, operator badges, and session durations, and remembers who was last seen when the server is empty. Unlocked admins can change difficulty, default game mode, whitelist, and operators live without restarting, edit the message of the day from the header, or add online players to the whitelist with one click.
+- **Online players & settings** — See avatars, operator badges, session durations, and the last player to leave. Admins can update difficulty, game mode, whitelist, and operators live, or edit the message of the day from the header.
+- **Player messaging** — Send chat or an on-screen banner to everyone or one player. If a recipient drops off the list, the draft stays private and **Send** waits for them to return or for you to choose someone else.
 - **Worlds & versions:** Switch worlds and Minecraft versions together. **Auto** matches each save's `level.dat` version to your configured `VERSION` list, caches server JARs to avoid repeat downloads, and separates worlds that need a one-way upgrade into a collapsed section with a backup copy enabled by default.
-- **World management:** Create new seeded worlds, drag and drop Java Edition `.zip` saves (up to 2 GB) onto **Saved worlds**, download any world as a `.zip` (including the active world), and delete inactive saves.
+- **World management:** Create new seeded worlds, drag and drop Java Edition `.zip` saves (up to 2 GB) onto **Saved worlds**, download any world as a `.zip` (including the active world), and delete inactive saves. Legacy Paper Nether and End folders stay grouped with their overworld.
 - **Datapacks per world:** Install, update, copy between worlds, download, and delete `.zip` datapacks from any world card in **Worlds & versions**. Auto-unwraps nested folders, checks `pack.mcmeta` compatibility and worldgen restart needs, toggles packs live via RCON on the active world, and surfaces `/reload` errors from the server log.
 - **LAN & external access:** Copy your same-device address or save your Pockets LAN address directly in the dashboard (no restart needed) for Home Wi-Fi play, or enable the built-in [playit.gg](https://playit.gg) tunnel so players outside your network can join without router port forwarding. Pause or resume the tunnel anytime from the dashboard.
 - **First-run setup & defaults:** Three-step EULA setup on first boot, default Pockets server icon in the Minecraft multiplayer list (preserving any custom `server-icon.png`), password-protected admin controls (`DASHBOARD_PASSWORD`), `OPS`/`WHITELIST` merging on restart, and automatic pre-update snapshots via Pockets.
@@ -57,10 +58,10 @@ Open **Worlds & versions** from the world link at the top of the dashboard, choo
 - **Switch worlds:** Leave **Play on** set to **Auto** and pick a saved world. Auto matches its `level.dat` version to your `VERSION` list when possible and previews the current and next world and version before confirming. A restart disconnects players.
 - **Choose a version first:** Set `VERSION` to a comma-separated list such as `latest,1.20.4` to enable the version picker. Selecting a version lists compatible worlds under **Ready to play** without restarting. Newer saves appear under **Requires a newer version**, and saves with unknown versions appear under **Check compatibility**.
 - **Create a world:** Open **New world** to pick a version, choose a world type, and optionally enter a seed. Existing worlds stay saved.
-- **Import a world:** Open **Import .zip** or drop a zipped Java Edition world folder onto **Saved worlds** (up to 2 GB). On Windows, find saves in `%appdata%\.minecraft\saves`. Importing adds the world without restarting.
-- **Download a world:** Click the download button on any world. For the active world, the server saves and makes a temporary copy first, so you need free disk space roughly equal to that world's size. Downloaded `.zip` files can be imported again if they are within the 2 GB limit.
+- **Import a world:** Open **Import .zip** or drop a zipped Java Edition world folder onto **Saved worlds** (up to 2 GB). On Windows, find saves in `%appdata%\.minecraft\saves`. The importer checks file sizes and ZIP checksums before adding the world without restarting.
+- **Download a world:** Click the download button on any world. For the active world, the server saves and makes a temporary copy first, so you need free disk space roughly equal to that world's size. If the save fails, the dashboard stops the download. Split Paper dimensions go into `DIM-1` and `DIM1` inside the ZIP for Java Edition imports.
 - **Manage datapacks:** Click the datapacks button on any world to drag and drop `.zip` datapacks (up to 64 MB each), replace existing packs, copy packs to other worlds, download, or delete them. On the active world, packs can be enabled, disabled, and reloaded live without restarting (worldgen and dimension packs still require a server restart).
-- **Upgrade a world:** Pick the newer version and expand **Requires upgrade**. For an active world, choose **Pause to upgrade** under **Current world** and wait for the save to finish, then choose **Upgrade** to review the one-way conversion. Leave the backup checked to keep a playable copy on the original version.
+- **Upgrade a world:** Pick the newer version and expand **Requires upgrade**. For an active world, choose **Pause to upgrade** under **Current world** and wait for the save to finish, then choose **Upgrade** to review the one-way conversion. Leave the backup checked to keep a playable copy on the original version, including any linked Paper dimension folders.
 
 ## Letting friends outside your network join (playit.gg)
 
@@ -95,10 +96,10 @@ Open **Worlds & versions** from the world link at the top of the dashboard, choo
 | `WORLD` | `plain` | No | *(empty)* | Optional direct URL to a world `.zip` archive to auto-import into `LEVEL` |
 | `OPS` | `plain` | No | *(empty)* | Comma-separated usernames granted operator permissions (merged on restart) |
 | `WHITELIST` | `plain` | No | *(empty)* | Comma-separated usernames allowed to join (merged on restart) |
-| `RCON_PASSWORD` | `secret` | Auto-generated | *(auto)* | Internal RCON password generated automatically by Pockets |
+| `RCON_PASSWORD` | `secret` | Auto-generated | *(auto)* | Pockets generates this password for live controls, player messages, and saving the active world before downloads |
 | `PLAYIT_SECRET_KEY` | `secret` | No | *(empty)* | Optional playit.gg agent secret key for external access without port forwarding |
 | `PLAYIT_ADDRESS` | `plain` | No | *(empty)* | Public playit.gg address to offer for invites while the tunnel is enabled |
-| `DASHBOARD_PASSWORD` | `secret` | No | *(auto-generated)* | Unlocks world and version controls, LAN address editing and tunnel management. Server status, the current world and online players stay visible without unlocking |
+| `DASHBOARD_PASSWORD` | `secret` | No | *(auto-generated)* | Unlocks player messaging, live settings, world and version controls, LAN address editing and tunnel management. Server status, the current world and online players stay visible without unlocking |
 
 ## Upstream project
 

@@ -184,6 +184,9 @@ services:
             while :; do
               resolve_config
               if [ ! -f /data/.pockets-no-world ]; then
+                # The dashboard may have unpaused during resolve_config. Check the
+                # committed pair, and boot that same pair after the version check.
+                resolve_config
                 WORLD_VER="$$(detect_world_version "/data/$$EFFECTIVE_LEVEL/level.dat" || true)"
                 if is_world_newer "$$WORLD_VER" "$$EFFECTIVE_VERSION"; then
                   printf '%s\n%s\n%s\n' "$$EFFECTIVE_LEVEL" "$$WORLD_VER" "$$EFFECTIVE_VERSION" > /data/.pockets-no-world 2>/dev/null || true
@@ -199,7 +202,6 @@ services:
               fi
               sleep 2 & wait "$$!" || true
             done
-            resolve_config
             export VERSION="$$EFFECTIVE_VERSION"
             export LEVEL="$$EFFECTIVE_LEVEL"
             export DIFFICULTY="$$EFFECTIVE_DIFFICULTY"

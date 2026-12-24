@@ -79,3 +79,7 @@
 - Release v1.3.0
 - Use fully qualified docker.io image reference for mc service for Podman compatibility
 - Release v1.3.1
+- Add dashboard player messaging (chat and on-screen banner) for everyone or individual online players
+- Protect private messages, world switches, Paper dimensions, ZIP transfers and datapack replacements
+- Fix false datapack warnings and clarify offline world download errors
+- Release v1.4.0

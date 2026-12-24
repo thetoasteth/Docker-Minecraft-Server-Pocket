@@ -10,6 +10,7 @@ const zlib = require("node:zlib");
 const {
   WorldImportError,
   validateWorldName,
+  requireStandaloneWorld,
   readWorldMetadata,
   parseReleaseVersion,
   parseZipCentralDirectory,
@@ -504,18 +505,18 @@ function parseDatapackLogErrors(chunkText) {
   const seen = new Set();
   const relevantRe =
     /(?:failed to (?:load|reload|read|parse)|couldn't (?:parse|load)|parsing error|validation error|unknown function|data ?pack|pack\.mcmeta|mcfunction|json(?:syntax|parse)exception|non \[a-z0-9\/._-\] character)/i;
+  const toggleConfirmation = /^(?:System chat:\s*)?(?:\[Rcon:\s*)?(?:Enabling|Disabling|Enabled|Disabled) data ?pack\s+\[.+\]\]?$/i;
 
   for (const raw of lines) {
     const trimmed = raw.trim();
     if (!trimmed) continue;
-    const isErrorOrWarn = /\/(?:ERROR|WARN)\]:/.test(trimmed);
-    if (!isErrorOrWarn && !relevantRe.test(trimmed)) continue;
-    // Skip noisy unrelated warns if they don't mention datapack-ish issues and aren't ERROR
-    if (!/\/ERROR\]:/.test(trimmed) && !relevantRe.test(trimmed)) continue;
+    if (!/\/ERROR\]:/i.test(trimmed) && !relevantRe.test(trimmed)) continue;
     // Strip leading timestamp + thread header "[12:34:56] [Server thread/ERROR]: "
     const cleaned = trimmed
       .replace(/^\[[0-9:.]+\]\s+\[[^\]]+\/(?:ERROR|WARN|INFO)\]:\s*/i, "")
       .trim();
+    // Minecraft echoes successful toggle commands as system chat in latest.log.
+    if (!/\/(?:WARN|ERROR)\]:/i.test(trimmed) && toggleConfirmation.test(cleaned)) continue;
     if (!cleaned || seen.has(cleaned)) continue;
     seen.add(cleaned);
     errors.push(cleaned.slice(0, 300));
@@ -526,6 +527,7 @@ function parseDatapackLogErrors(chunkText) {
 
 async function resolveWorldDir(dataDir, rawWorldName) {
   const worldName = validateWorldName(rawWorldName);
+  await requireStandaloneWorld(dataDir, worldName);
   const worldDir = path.join(dataDir, worldName);
   const levelPath = path.join(worldDir, "level.dat");
   const stat = await fs.promises.lstat(levelPath).catch(() => null);
@@ -826,20 +828,35 @@ async function copyWorldDatapack({ dataDir, sourceWorld, packName, targetWorld, 
   }
 
   await fs.promises.mkdir(dstDpDir, { recursive: true });
-  if (dstStat) {
-    await fs.promises.rm(dstPath, { recursive: true, force: true });
-  }
-  if (srcStat.isDirectory()) {
-    await fs.promises.cp(srcPath, dstPath, { recursive: true });
-  } else {
-    const tmpPath = path.join(dstDpDir, `.copy-${Date.now()}-${crypto.randomBytes(4).toString("hex")}.tmp`);
-    try {
+  // Stage outside the live pack folder, on the same volume for atomic file replacement.
+  const stage = await fs.promises.mkdtemp(path.join(dataDir, ".datapack-copy-"));
+  const tmpPath = path.join(stage, "new");
+  const previous = path.join(stage, "previous");
+  let keepPrevious = false;
+  try {
+    if (srcStat.isDirectory()) {
+      await fs.promises.cp(srcPath, tmpPath, { recursive: true, errorOnExist: true });
+    } else {
       await fs.promises.copyFile(srcPath, tmpPath);
+    }
+    // A non-empty directory cannot be replaced directly by rename.
+    if (dstStat && (dstStat.isDirectory() || srcStat.isDirectory())) {
+      await fs.promises.rename(dstPath, previous);
+      keepPrevious = true;
+    }
+    try {
       await fs.promises.rename(tmpPath, dstPath);
     } catch (err) {
-      await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
+      if (keepPrevious) {
+        await fs.promises.rename(previous, dstPath);
+        keepPrevious = false;
+      }
       throw err;
     }
+    keepPrevious = false;
+  } finally {
+    // If even rollback failed, keep the original available for recovery.
+    if (!keepPrevious) await fs.promises.rm(stage, { recursive: true, force: true }).catch(() => {});
   }
 
   let hasWorldgen = false;

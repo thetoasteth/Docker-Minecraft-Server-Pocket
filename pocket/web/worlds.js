@@ -410,6 +410,7 @@ async function parseZipCentralDirectory(fh, fileSize, maxEntries = DEFAULT_MAX_E
     const versionMadeBy = cdBuf.readUInt16LE(cursor + 4);
     const flags = cdBuf.readUInt16LE(cursor + 8);
     const method = cdBuf.readUInt16LE(cursor + 10);
+    const crc = cdBuf.readUInt32LE(cursor + 16);
     let compressedSize = cdBuf.readUInt32LE(cursor + 20);
     let uncompressedSize = cdBuf.readUInt32LE(cursor + 24);
     const nameLen = cdBuf.readUInt16LE(cursor + 28);
@@ -486,6 +487,7 @@ async function parseZipCentralDirectory(fh, fileSize, maxEntries = DEFAULT_MAX_E
       parts,
       isDirectory,
       method,
+      crc,
       compressedSize,
       uncompressedSize,
       localHeaderOffset,
@@ -567,7 +569,16 @@ async function extractEntryToFile(fh, zipPath, fileSize, entry, destPath, budget
 
   await fs.promises.mkdir(path.dirname(destPath), { recursive: true });
 
-  if (entry.compressedSize === 0 && entry.method === 0) {
+  let bytes = 0;
+  let crc = 0;
+  function verifyEntry() {
+    if (bytes !== entry.uncompressedSize || crc !== entry.crc) {
+      throw new WorldImportError(400, `ZIP entry "${entry.relPath}" is damaged (size or CRC mismatch). Re-export the ZIP and try again.`);
+    }
+  }
+  if (entry.compressedSize === 0) {
+    if (entry.method !== 0) throw new WorldImportError(400, `ZIP entry "${entry.relPath}" is truncated.`);
+    verifyEntry();
     await fs.promises.writeFile(destPath, Buffer.alloc(0));
     return;
   }
@@ -589,6 +600,8 @@ async function extractEntryToFile(fh, zipPath, fileSize, entry, destPath, budget
         );
         return;
       }
+      bytes += chunk.length;
+      crc = zlib.crc32(chunk, crc);
       callback(null, chunk);
     },
   });
@@ -599,8 +612,16 @@ async function extractEntryToFile(fh, zipPath, fileSize, entry, destPath, budget
     await pipeline(readStream, limiter, writeStream);
   } else {
     const inflate = zlib.createInflateRaw();
-    await pipeline(readStream, inflate, limiter, writeStream);
+    try {
+      await pipeline(readStream, inflate, limiter, writeStream);
+    } catch (err) {
+      if (err.code === "Z_DATA_ERROR" || err.code === "Z_BUF_ERROR") {
+        throw new WorldImportError(400, `ZIP entry "${entry.relPath}" is damaged or incomplete.`);
+      }
+      throw err;
+    }
   }
+  verifyEntry();
 }
 
 async function importWorldFromZip({
@@ -751,6 +772,48 @@ async function countWorldDatapacks(worldPath) {
   return count;
 }
 
+// Legacy Paper/Bukkit saves store DIM-1 and DIM1 beside the overworld.
+// A suffix alone does not make an independent save a dimension.
+const SPLIT_DIMENSIONS = [
+  { suffix: "_nether", folder: "DIM-1" },
+  { suffix: "_the_end", folder: "DIM1" },
+];
+
+async function statIfPresent(file) {
+  try {
+    return await fs.promises.lstat(file);
+  } catch (err) {
+    if (err.code === "ENOENT" || err.code === "ENOTDIR") return null;
+    throw err;
+  }
+}
+
+async function splitDimensions(dataDir, name) {
+  const dimensions = [];
+  for (const { suffix, folder } of SPLIT_DIMENSIONS) {
+    const dir = path.join(dataDir, name + suffix);
+    if (!(await statIfPresent(dir))?.isDirectory()) continue;
+    if (!(await statIfPresent(path.join(dir, folder)))?.isDirectory()) continue;
+    if (await statIfPresent(path.join(dir, "region"))) continue;
+    if (await statIfPresent(path.join(dir, "dimensions", "minecraft", "overworld"))) continue;
+    dimensions.push({ suffix, folder, dir });
+  }
+  return dimensions;
+}
+
+async function dimensionParent(dataDir, name) {
+  const part = SPLIT_DIMENSIONS.find(({ suffix }) => name.endsWith(suffix));
+  if (!part) return null;
+  const parent = name.slice(0, -part.suffix.length);
+  if (!parent || !(await statIfPresent(path.join(dataDir, parent, "level.dat")))?.isFile()) return null;
+  return (await splitDimensions(dataDir, parent)).some(d => d.suffix === part.suffix) ? parent : null;
+}
+
+async function requireStandaloneWorld(dataDir, name) {
+  const parent = await dimensionParent(dataDir, name);
+  if (parent) throw new WorldImportError(409, `"${name}" is a dimension of "${parent}". Manage the main world instead.`);
+}
+
 async function listWorlds(dataDir, activeLevel = "world", selectedLevel = activeLevel, { includeSize = false } = {}) {
   const nextLevel = selectedLevel || activeLevel;
   let canImport = false;
@@ -780,6 +843,8 @@ async function listWorlds(dataDir, activeLevel = "world", selectedLevel = active
       continue;
     }
 
+    if (await dimensionParent(dataDir, dirent.name)) continue;
+    const dimensions = await splitDimensions(dataDir, dirent.name);
     const [hasNether, hasEnd, regionFiles, meta, sizeBytes, datapackCount] = await Promise.all([
       fs.promises
         .stat(path.join(worldPath, "DIM-1"))
@@ -794,7 +859,8 @@ async function listWorlds(dataDir, activeLevel = "world", selectedLevel = active
         .then((list) => list.filter((f) => f.endsWith(".mca")).length)
         .catch(() => 0),
       readWorldMetadata(path.join(worldPath, "level.dat")),
-      includeSize ? getWorldSize(worldPath) : null,
+      includeSize ? Promise.all([worldPath, ...dimensions.map(d => d.dir)].map(getWorldSize))
+        .then(sizes => sizes.reduce((sum, size) => sum + size, 0)) : null,
       countWorldDatapacks(worldPath),
     ]);
 
@@ -805,8 +871,9 @@ async function listWorlds(dataDir, activeLevel = "world", selectedLevel = active
       mcVersion: meta ? meta.mcVersion : null,
       dataVersion: meta ? meta.dataVersion : null,
       isSnapshot: meta ? meta.isSnapshot : false,
-      hasNether,
-      hasEnd,
+      hasNether: hasNether || dimensions.some(d => d.folder === "DIM-1"),
+      hasEnd: hasEnd || dimensions.some(d => d.folder === "DIM1"),
+      splitFolders: dimensions.map(d => dirent.name + d.suffix),
       regionFiles,
       sizeBytes,
       datapackCount,
@@ -823,8 +890,9 @@ async function listWorlds(dataDir, activeLevel = "world", selectedLevel = active
   return { activeLevel, selectedLevel: nextLevel, canImport, worlds };
 }
 
-async function deleteWorld(dataDir, rawName, activeLevel = "world") {
+async function deleteWorld(dataDir, rawName, activeLevel = "world", confirmedFolders = []) {
   const safeName = validateWorldName(rawName);
+  await requireStandaloneWorld(dataDir, safeName);
   if (safeName === activeLevel) {
     throw new WorldImportError(409, `Cannot delete the currently active world "${activeLevel}".`);
   }
@@ -854,6 +922,13 @@ async function deleteWorld(dataDir, rawName, activeLevel = "world") {
     throw new WorldImportError(400, `"${safeName}" does not contain level.dat and cannot be deleted here.`);
   }
 
+  const dimensions = await splitDimensions(dataDir, safeName);
+  const folders = dimensions.map(d => safeName + d.suffix);
+  if (folders.includes(activeLevel) || folders.length !== confirmedFolders.length ||
+      folders.some(name => !confirmedFolders.includes(name))) {
+    throw new WorldImportError(409, "Check the linked dimension folders before deleting this world. Refresh and try again.");
+  }
+  for (const { dir } of dimensions) await fs.promises.rm(dir, { recursive: true });
   await fs.promises.rm(targetDir, { recursive: true, force: false });
   return { deleted: safeName };
 }
@@ -861,6 +936,7 @@ async function deleteWorld(dataDir, rawName, activeLevel = "world") {
 async function copyWorld(dataDir, sourceName, backupName, activeLevel = "") {
   const safeSource = validateWorldName(sourceName);
   const safeBackup = validateWorldName(backupName);
+  await requireStandaloneWorld(dataDir, safeSource);
 
   if (safeSource === safeBackup) {
     throw new WorldImportError(400, "Backup name must be different from the world name.");
@@ -900,27 +976,32 @@ async function copyWorld(dataDir, sourceName, backupName, activeLevel = "") {
   await fs.promises.mkdir(importsRoot, { recursive: true });
   const stageDir = path.join(importsRoot, `backup-${Date.now()}-${crypto.randomBytes(6).toString("hex")}`);
 
+  const dimensions = await splitDimensions(dataDir, safeSource);
+  if (dimensions.some(d => safeSource + d.suffix === activeLevel || safeBackup + d.suffix === activeLevel)) {
+    throw new WorldImportError(409, "Cannot copy a running dimension.");
+  }
+  const published = [];
   try {
-    await fs.promises.cp(srcDir, stageDir, {
-      recursive: true,
-      errorOnExist: true,
-      verbatimSymlinks: false,
-      filter: (src) => path.basename(src) !== "session.lock",
-    });
-
-    try {
-      await fs.promises.lstat(destDir);
-      throw new WorldImportError(409, `A world or folder named "${safeBackup}" already exists.`);
-    } catch (err) {
-      if (err instanceof WorldImportError) throw err;
-      if (!err || err.code !== "ENOENT") throw err;
+    // Preserve each dimension's own metadata. Publish the overworld last.
+    const parts = [...dimensions, { suffix: "", dir: srcDir }];
+    for (const { suffix, dir } of parts) {
+      await fs.promises.cp(dir, path.join(stageDir, safeBackup + suffix), {
+        recursive: true,
+        filter: (src) => path.basename(src) !== "session.lock",
+      });
     }
-
-    await fs.promises.rename(stageDir, destDir);
+    for (const { suffix } of parts) {
+      const dest = destDir + suffix;
+      if (await statIfPresent(dest)) throw new WorldImportError(409, `"${safeBackup + suffix}" already exists.`);
+      await fs.promises.rename(path.join(stageDir, safeBackup + suffix), dest);
+      published.push(dest);
+    }
     return { source: safeSource, backup: safeBackup };
   } catch (err) {
-    await fs.promises.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+    for (const dest of published) await fs.promises.rm(dest, { recursive: true, force: true }).catch(() => {});
     throw err;
+  } finally {
+    await fs.promises.rm(stageDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -990,6 +1071,8 @@ module.exports = {
   selectWorldEntries,
   importWorldFromZip,
   countWorldDatapacks,
+  splitDimensions,
+  requireStandaloneWorld,
   measureDir,
   listWorlds,
   deleteWorld,

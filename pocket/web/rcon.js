@@ -33,14 +33,19 @@ function sendRconCommand({ host, port, password, command, timeoutMs = 5000 }) {
       if (done) return;
       done = true;
       socket.destroy();
-      if (err) reject(err);
-      else resolve(value);
+      if (err) {
+        // The command is written only after authentication. A lost reply
+        // after that point can mean the server already applied it.
+        err.commandSent = authed;
+        reject(err);
+      } else resolve(value);
     }
 
     socket.setTimeout(timeoutMs, () => finish(new Error("RCON connection timed out.")));
     socket.on("error", (err) => finish(err));
     socket.on("close", () => {
-      if (authed) finish(null, "");
+      if (authed && command === "stop") finish(null, "");
+      else if (authed) finish(new Error("RCON connection closed before the command reply."));
       else finish(new Error("RCON connection closed before login."));
     });
     socket.on("connect", () => socket.write(encodePacket(1, TYPE_AUTH, password)));
@@ -72,4 +77,18 @@ function sendRconCommand({ host, port, password, command, timeoutMs = 5000 }) {
   });
 }
 
-module.exports = { sendRconCommand, encodePacket };
+// The RCON transport returns command errors as ordinary text packets.
+function noPlayerFound(reply) {
+  return /no (?:player|entity) was found|cannot find player|player .* not found|unknown player|no targets matched/i.test(reply);
+}
+
+function commandFailed(reply) {
+  const text = String(reply || "").replace(/§./g, "").trim();
+  return noPlayerFound(text) ||
+    /unknown (?:or incomplete )?command|incomplete command|incorrect argument|syntax error|<--\[HERE\]/i.test(text) ||
+    /invalid (?:argument|component|json|chat|text)|expected (?:whitespace|a |an |literal)/i.test(text) ||
+    /no permission|permission denied|(?:do not|don't) have permission|not (?:allowed|permitted)/i.test(text) ||
+    /could not save|unable to save|saving (?:was )?unsuccessful|\b(?:failed|failure|error|exception)\b/i.test(text);
+}
+
+module.exports = { sendRconCommand, encodePacket, commandFailed, noPlayerFound };
