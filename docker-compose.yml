@@ -1,6 +1,6 @@
 services:
   mc:
-    image: itzg/minecraft-server:latest
+    image: docker.io/itzg/minecraft-server:latest
     mem_limit: 4g
     stop_grace_period: 30s
     cap_add:

@@ -2536,3 +2536,34 @@ test("unlocked dashboard manages datapacks via API with live RCON reload, toggle
   assert.equal(delBody.reloaded, true);
   assert.equal(fs.existsSync(path.join(dataDir, "world", "datapacks", "ai-pack.zip")), false);
 });
+
+test("docker-compose.yml and Containerfiles use fully qualified image names for Podman compatibility", async () => {
+  const repoRoot = path.resolve(__dirname, "..", "..");
+  const hasExplicitRegistry = (ref) => {
+    const firstSegment = ref.split("/")[0] || "";
+    return firstSegment.includes(".") || firstSegment.includes(":") || firstSegment === "localhost";
+  };
+
+  const compose = await fs.promises.readFile(path.join(repoRoot, "docker-compose.yml"), "utf8");
+  const composeImages = [...compose.matchAll(/^\s+image:\s*["']?([^\s"']+)["']?/gm)].map((m) => m[1]);
+  assert.ok(composeImages.length > 0, "docker-compose.yml should declare at least one image");
+  for (const img of composeImages) {
+    assert.ok(
+      hasExplicitRegistry(img),
+      `docker-compose.yml image "${img}" must include an explicit registry (e.g. docker.io/) for Podman`
+    );
+  }
+
+  for (const rel of ["pocket/web/Containerfile", "pocket/playit/Containerfile"]) {
+    const content = await fs.promises.readFile(path.join(repoRoot, rel), "utf8");
+    const fromRefs = [...content.matchAll(/^FROM\s+(?:--\S+\s+)*([^\s]+)/gim)].map((m) => m[1]);
+    assert.ok(fromRefs.length > 0, `${rel} should declare a FROM image`);
+    for (const ref of fromRefs) {
+      if (ref.toLowerCase() === "scratch") continue;
+      assert.ok(
+        hasExplicitRegistry(ref),
+        `${rel} FROM image "${ref}" must include an explicit registry (e.g. docker.io/) for Podman`
+      );
+    }
+  }
+});

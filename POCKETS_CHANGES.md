@@ -77,3 +77,5 @@
 - Add Pockets Hub install instructions to README
 - Add per-world datapack installation, live enable/disable, reload diagnostics, and copy/download controls to the dashboard
 - Release v1.3.0
+- Use fully qualified docker.io image reference for mc service for Podman compatibility
+- Release v1.3.1
