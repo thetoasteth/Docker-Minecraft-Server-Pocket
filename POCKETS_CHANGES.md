@@ -83,3 +83,4 @@
 - Protect private messages, world switches, Paper dimensions, ZIP transfers and datapack replacements
 - Fix false datapack warnings and clarify offline world download errors
 - Release v1.4.0
+- Hide dashboard proxy addresses from Minecraft invites and show playit.gg setup in the Public tab

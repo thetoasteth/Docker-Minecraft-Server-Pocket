@@ -634,6 +634,13 @@ function classifyHost(hostStr) {
   return "other";
 }
 
+// Only direct LAN and loopback connections share the dashboard port with Minecraft.
+function directJoinHost(host) {
+  const { hostname, port } = extractHostnameAndPort(host);
+  if (!port || hostname.endsWith(".localhost") || hostname === "0.0.0.0" || hostname === "::") return "";
+  return classifyHost(host) === "other" ? "" : host;
+}
+
 function normalizeLanAddress(raw, fallbackPort = "") {
   let s = String(raw ?? "").trim();
   if (!s) return "";
@@ -663,13 +670,8 @@ function normalizeLanAddress(raw, fallbackPort = "") {
 }
 
 function renderAddress(address, isPublic, note = "") {
-  let label;
-  if (isPublic) {
-    label = "Public address · playit.gg";
-  } else {
-    const hostKind = classifyHost(address);
-    label = hostKind === "device" ? "This device" : hostKind === "lan" ? "Same network · LAN" : "Local address";
-  }
+  const label = isPublic ? "Public address · playit.gg"
+    : classifyHost(address) === "device" ? "This device" : "Same network · LAN";
   return `
       <div class="connect-box${isPublic ? " highlight" : ""}">
         <div class="label">${label}</div>
@@ -739,16 +741,16 @@ function renderLanSection(lanAddress, currentHost) {
 function renderPlayitSection(config) {
   if (!config.playitConfigured) {
     return `
-      <details class="tunnel-details" id="playit-card">
-        <summary>Invite friends outside your network with playit.gg</summary>
+      <div class="playit-setup" id="playit-card">
+        <strong>Invite friends outside your network with playit.gg</strong>
         <ol class="steps">
-          <li>Create a free account at <a href="https://playit.gg" target="_blank" rel="noopener noreferrer">playit.gg</a>. Under <strong>Agents</strong>, create a <strong>Docker</strong> agent and copy its secret key.</li>
-          <li>Add a <strong>Minecraft Java</strong> tunnel targeting <code>127.0.0.1:25565</code>. This Pocket forwards it to <code>mc:25565</code>.</li>
-          <li>In Pockets <strong>Runtime variables</strong>, set <code>PLAYIT_SECRET_KEY</code> to the key. To show your public address here, also set <code>PLAYIT_ADDRESS</code>.</li>
-          <li>Set <code>WHITELIST</code> to a comma-separated list of allowed Minecraft usernames before sharing.</li>
-          <li>Click <strong>Restart</strong> or <strong>Update</strong> in Pockets.</li>
+          <li>Sign in at <a href="https://playit.gg/account/agents" target="_blank" rel="noopener noreferrer">playit.gg</a>. Under <strong>Agents</strong>, create a <strong>Docker</strong> agent and copy its secret key.</li>
+          <li>Add a <strong>Minecraft Java</strong> tunnel to that agent. Set the local address to <code>127.0.0.1:25565</code>.</li>
+          <li>In Pockets → <strong>Runtime variables</strong>, paste the key into <code>PLAYIT_SECRET_KEY</code>. To show a copy button here, set <code>PLAYIT_ADDRESS</code> to the tunnel’s public address.</li>
+          <li>To limit access, set <code>WHITELIST</code> to your players’ Minecraft usernames, separated by commas.</li>
+          <li>Click <strong>Restart</strong> or <strong>Update</strong> in Pockets, then share the public address with friends.</li>
         </ol>
-      </details>`;
+      </div>`;
   }
 
   const whitelistEnabled = typeof config.whitelistEnabled === "boolean"
@@ -845,15 +847,12 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
             <div class="hint" style="margin:0;">Set <code>DASHBOARD_PASSWORD</code> in Pockets <strong>Runtime variables</strong> and restart to manage this server from here.</div>
           </div>
         </div>`;
-  const currentHost = initialHost || "localhost:8080";
-  const currentHostKind = classifyHost(currentHost);
-  const localTabLabel = currentHostKind === "device" ? "This device" : currentHostKind === "lan" ? "Same network" : "Local";
+  const currentHost = directJoinHost(initialHost);
+  const currentHostKind = currentHost ? classifyHost(currentHost) : "";
+  const localTabLabel = currentHostKind === "device" ? "This device" : "Same network";
   const localNote = currentHostKind === "device"
     ? "Only works on the computer running Pockets."
-    : currentHostKind === "lan"
-      ? "For devices on the same network as this server."
-      : "The address you used to open this dashboard.";
-  const localAddress = renderAddress(currentHost, false, localNote);
+    : "For devices on the same network as this server.";
   const lanSectionHtml = renderLanSection(auth.lanAddress || "", currentHost);
   const safeType = escapeHtml(config.type);
   const safeVersion = escapeHtml(config.version || "LATEST");
@@ -909,19 +908,19 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
             </div>`
       : '<span class="badge warn">Waiting for EULA</span>';
 
-  // The hero shows the single best address to share (plus a saved LAN address); the Join card lists every option.
+  // Keep the header available for live LAN edits and tunnel changes, even when it starts empty.
   const savedLan = String(auth.lanAddress || "");
   const heroChoice = config.playitConfigured && config.playitAddress && !playitPaused
     ? "public"
-    : savedLan ? "lan" : "local";
+    : savedLan ? "lan" : currentHost ? "local" : "";
   const heroAddress = heroChoice === "public" ? config.playitAddress : heroChoice === "lan" ? savedLan : currentHost;
   const heroLabels = { public: "Join address · Public", lan: "Join address · Home Wi-Fi", local: `Join address · ${localTabLabel}` };
   const copyIcon = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M15 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h1"/></svg>`;
   const heroJoinHtml = `
-        <div class="hero-addrs">
+        <div class="hero-addrs"${heroAddress ? "" : " hidden"}>
         <div class="hero-join" id="hero-join" data-local-label="${escapeHtml(localTabLabel)}" data-local-kind="${currentHostKind}">
           <div class="hero-join-text">
-            <div class="label" id="hero-address-label">${escapeHtml(heroLabels[heroChoice])}</div>
+            <div class="label" id="hero-address-label">${escapeHtml(heroLabels[heroChoice] || "")}</div>
             <span class="addr" id="hero-address">${escapeHtml(heroAddress)}</span>
           </div>
           <button id="hero-copy-btn" class="copy-btn" type="button" aria-label="Copy join address">${copyIcon}<span aria-live="polite">Copy</span></button>
@@ -935,11 +934,11 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         </div>
         </div>`;
 
-  const addrTabs = [];
-  if (config.playitConfigured) addrTabs.push({ key: "public", label: "Public", html: renderPlayitSection(config) });
-  if (lanSectionHtml) addrTabs.push({ key: "lan", label: "Home Wi-Fi", html: lanSectionHtml, empty: !savedLan });
-  addrTabs.push({ key: "local", label: localTabLabel, html: localAddress });
-  const selectedAddrTab = addrTabs.some((t) => t.key === heroChoice) ? heroChoice : addrTabs[0].key;
+  const addrTabs = [{ key: "public", label: "Public", html: renderPlayitSection(config) }];
+  if (lanSectionHtml) addrTabs.push({ key: "lan", label: "Home Wi-Fi", html: lanSectionHtml });
+  if (currentHost) addrTabs.push({ key: "local", label: localTabLabel, html: renderAddress(currentHost, false, localNote) });
+  const selectedAddrTab = heroChoice === "lan" && !lanSectionHtml ? "local"
+    : heroChoice || (config.playitConfigured ? "public" : "lan");
   const joinCardHtml = `<section class="card${config.playitConfigured && config.eulaAccepted && playitPaused ? " tunnel-paused" : ""}" id="join-card">
           <div class="card-head">
             <h2 class="card-title">Join server</h2>
@@ -954,7 +953,6 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           <p class="hint join-hint">${config.eulaAccepted
             ? "In Java Edition, go to <strong>Multiplayer → Add Server</strong> and paste an address."
             : "Set <code>EULA=TRUE</code> in Pockets and restart before joining."}</p>
-          ${config.playitConfigured ? "" : renderPlayitSection(config)}
         </section>`;
 
 
@@ -1133,7 +1131,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       border-radius: var(--radius);
       overflow: hidden;
     }
-    .hero-join[hidden] { display: none; }
+    .hero-addrs[hidden], .hero-join[hidden] { display: none; }
     .hero-join-text { padding: 9px 16px; min-width: 0; }
     .hero-join .label { color: var(--muted); }
     .hero-join .addr {
@@ -1348,8 +1346,11 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     .check-item.missing .check-val { color: #f5cd79; }
     .check-item.ok .check-val { color: var(--brand); }
     #join-card { scroll-margin-top: 16px; }
-    #join-card .join-hint { margin: 14px 0 0; }
-    #join-card > .tunnel-details { margin-top: 12px; }
+    #join-card .join-hint { display: none; margin: 14px 0 0; }
+    #join-card .addr-panel:not([hidden]):has(.connect-box:not([hidden])) ~ .join-hint { display: block; }
+    #join-card.tunnel-paused #addr-panel-public:not([hidden]) ~ .join-hint { display: none; }
+    .playit-setup { font-size: 0.9rem; line-height: 1.5; overflow-wrap: anywhere; }
+    .playit-setup .steps { margin-top: 10px; font-size: 0.84rem; }
     .lan-section { display: grid; gap: 8px; }
     .addr-tabs {
       display: flex;
@@ -1360,7 +1361,6 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       border: 1px solid var(--border);
       border-radius: var(--radius);
     }
-    .addr-tabs:has(> .addr-tab:only-child) { display: none; }
     .addr-tab {
       flex: 1;
       min-width: 0;
@@ -2930,7 +2930,6 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       var EULA_ACCEPTED = ${config.eulaAccepted ? "true" : "false"};
       var banner = document.getElementById("error-banner");
       var addrEl = document.getElementById("server-address");
-      var copyBtn = document.getElementById("copy-btn");
       var refreshBtn = document.getElementById("refresh-btn");
       var serverStatus = document.getElementById("server-status");
       var statusText = document.getElementById("status-text");
@@ -3205,16 +3204,19 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       var inviteLabel = playersInvite && playersInvite.querySelector("span");
       var publicAddr = document.getElementById("playit-address");
 
-      // Mirror the server's choice: public tunnel when it's running, then a saved LAN address, then this host.
+      // Only fall back to a device or LAN address supplied by the server.
       function syncHeroAddress() {
         if (!heroAddrEl || !heroJoin) return;
         var paused = Boolean(tunnelToggleBtn && tunnelToggleBtn.getAttribute("data-paused") === "true");
-        var choice = publicAddr && !paused ? "public" : savedLanAddress ? "lan" : "local";
+        var choice = publicAddr && !paused ? "public" : savedLanAddress ? "lan" : addrEl ? "local" : "";
         heroAddrEl.textContent = choice === "public" ? publicAddr.textContent.trim()
           : choice === "lan" ? savedLanAddress
-          : addrEl ? addrEl.textContent.trim() : heroAddrEl.textContent;
-        heroAddrLabel.textContent = (document.body.classList.contains("is-down") ? "Not joinable right now · " : "Join address · ") + (choice === "public" ? "Public"
-          : choice === "lan" ? "Home Wi-Fi" : heroJoin.getAttribute("data-local-label"));
+          : addrEl ? addrEl.textContent.trim() : "";
+        heroJoin.parentElement.hidden = !heroAddrEl.textContent;
+        var label = choice === "public" ? "Public" : choice === "lan" ? "Home Wi-Fi" : heroJoin.dataset.localLabel;
+        heroAddrLabel.textContent = choice
+          ? (document.body.classList.contains("is-down") ? "Not joinable right now · " : "Join address · ") + label
+          : "";
         // Alongside a public address, also surface a saved LAN address for friends on the same Wi-Fi.
         var heroLan = document.getElementById("hero-lan");
         var heroLanAddr = document.getElementById("hero-lan-address");
@@ -3283,10 +3285,6 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         showError("Dashboard error: " + (e && e.message ? e.message : "unexpected failure"));
       });
 
-      if (addrEl && window.location && window.location.host) {
-        addrEl.textContent = window.location.host;
-      }
-
       function fallbackCopy(text) {
         var ta = document.createElement("textarea");
         ta.value = text;
@@ -3313,7 +3311,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         });
       }
 
-      bindCopyButton(copyBtn, addrEl);
+      bindCopyButton(document.getElementById("copy-btn"), addrEl);
       bindCopyButton(document.getElementById("copy-lan-btn"), document.getElementById("lan-address"));
       bindCopyButton(document.getElementById("copy-playit-btn"), document.getElementById("playit-address"));
 
@@ -4799,7 +4797,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           copyLevelBtn.title = "Copy world name";
           copyLevelBtn.setAttribute("aria-label", "Copy world name " + w.name);
           copyLevelBtn.className = "icon-btn world-copy";
-          copyLevelBtn.appendChild(copyBtn.querySelector("svg").cloneNode(true));
+          copyLevelBtn.innerHTML = '${copyIcon}';
           var feedback = document.createElement("span");
           feedback.setAttribute("aria-live", "polite");
           copyLevelBtn.appendChild(feedback);
@@ -8574,7 +8572,7 @@ function createApp(options = {}) {
         readLiveServerSettings(),
       ]);
       const effectiveConfig = buildEffectiveConfig(liveSettings, cachedStatus);
-      const html = renderDashboardHtml(effectiveConfig, getRequestHost(req), {
+      const html = renderDashboardHtml(effectiveConfig, isHttpsRequest(req) ? "" : getRequestHost(req), {
         passwordConfigured: sessionAuth.configured,
         unlocked,
         versionState,

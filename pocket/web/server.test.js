@@ -469,6 +469,11 @@ test("initial startup UI shows EULA setup and playit.gg instructions before vari
     assert.match(html, /PLAYIT_SECRET_KEY/);
     assert.match(html, /Changes disabled/);
 
+    const proxied = await fetch(`http://127.0.0.1:${port}/`, {
+      headers: { "X-Forwarded-Host": "192.168.1.42:18793", "X-Forwarded-Proto": "https" },
+    });
+    assert.doesNotMatch(await proxied.text(), /192\.168\.1\.42:18793|id="addr-tab-local"/);
+
     const noPwDelete = await fetch(`http://127.0.0.1:${port}/api/worlds/some-world`, { method: "DELETE" });
     assert.equal(noPwDelete.status, 403);
     const noPwUnlock = await fetch(`http://127.0.0.1:${port}/api/session`, {
@@ -540,6 +545,66 @@ test("Join Server pairs each address with its own copy button and handles a miss
     "192.168.1.42:18806"
   );
   assert.match(lanViewHtml, /Same network · LAN/);
+});
+
+test("dashboard proxies never become join addresses and Public shows playit setup even when locked", () => {
+  const config = { eulaAccepted: true };
+  for (const host of ["pockets.example.ts.net:18793", "dashboard.example.org:8080", "pockets.localhost:18786"]) {
+    for (const unlocked of [false, true]) {
+      const html = renderDashboardHtml(config, host, { passwordConfigured: true, unlocked });
+      assert.ok(!html.includes(host));
+      assert.doesNotMatch(html, /id="addr-tab-local"|id="server-address"|window\.location\.host/);
+      assert.match(html, /class="hero-addrs" hidden/);
+      assert.match(html, /id="addr-tab-lan"[^>]+aria-selected="true"/);
+      assert.match(html, /id="addr-tab-public"[^>]*>Public<\/button>/);
+      const panel = html.match(/id="addr-panel-public"[^>]*>([\s\S]*?)<\/ol>/)?.[1];
+      assert.match(panel, /playit\.gg[\s\S]*Docker[\s\S]*Minecraft Java[\s\S]*127\.0\.0\.1:25565/);
+      assert.match(panel, /PLAYIT_SECRET_KEY[\s\S]*PLAYIT_ADDRESS[\s\S]*WHITELIST/);
+      assert.doesNotMatch(panel, /<details|copy-playit-btn/);
+    }
+  }
+});
+
+test("behind a proxy the header clears and restores invites on tunnel and LAN changes", () => {
+  const config = { eulaAccepted: true, playitConfigured: true, playitAddress: "friends.joinmc.link" };
+  const host = "pockets.example.ts.net:18793";
+  const lan = "192.168.1.42:18806";
+  const paused = renderDashboardHtml(config, host, { playitPaused: true });
+  assert.match(paused, /class="hero-addrs" hidden/);
+  assert.match(paused, /id="addr-tab-public"[^>]+aria-selected="true"/);
+  const saved = renderDashboardHtml(config, host, { playitPaused: true, lanAddress: lan });
+  assert.match(saved, /id="hero-address">192\.168\.1\.42:18806<\/span>/);
+
+  const script = paused.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const label = {};
+  const context = {
+    window: { isSecureContext: false }, crypto: {},
+    document: {
+      body: { classList: { contains: () => false } },
+      getElementById: id => id === "playit-address" ? { textContent: config.playitAddress } : null,
+    },
+    playersInvite: { querySelector: () => label },
+    heroJoin: { parentElement: {}, dataset: {} }, heroAddrEl: {}, heroAddrLabel: {},
+    addrEl: null, savedLanAddress: "", tunnelToggleBtn: { getAttribute: () => "true" },
+  };
+  require("node:vm").runInNewContext(script.slice(script.indexOf("var inviteAddress ="),
+    script.indexOf('bindCopyButton(document.getElementById("hero-copy-btn")')), context);
+  function checkInvite(address) {
+    context.syncHeroAddress();
+    assert.equal(context.heroJoin.parentElement.hidden, !address);
+    assert.equal(context.heroAddrEl.textContent, address);
+    assert.equal(context.inviteAddress, address);
+    assert.equal(label.textContent, address ? "Copy invite address" : "Set up sharing");
+  }
+  checkInvite("");
+  context.tunnelToggleBtn.getAttribute = () => "false";
+  checkInvite(config.playitAddress);
+  context.tunnelToggleBtn.getAttribute = () => "true";
+  checkInvite("");
+  context.savedLanAddress = lan;
+  checkInvite(lan);
+  context.savedLanAddress = "";
+  checkInvite("");
 });
 
 test("dashboard prioritises joining when locked and managing worlds when unlocked", () => {

@@ -28,7 +28,7 @@ On top of the upstream [`itzg/docker-minecraft-server`](https://github.com/itzg/
 - **Worlds & versions:** Switch worlds and Minecraft versions together. **Auto** matches each save's `level.dat` version to your configured `VERSION` list, caches server JARs to avoid repeat downloads, and separates worlds that need a one-way upgrade into a collapsed section with a backup copy enabled by default.
 - **World management:** Create new seeded worlds, drag and drop Java Edition `.zip` saves (up to 2 GB) onto **Saved worlds**, download any world as a `.zip` (including the active world), and delete inactive saves. Legacy Paper Nether and End folders stay grouped with their overworld.
 - **Datapacks per world:** Install, update, copy between worlds, download, and delete `.zip` datapacks from any world card in **Worlds & versions**. Auto-unwraps nested folders, checks `pack.mcmeta` compatibility and worldgen restart needs, toggles packs live via RCON on the active world, and surfaces `/reload` errors from the server log.
-- **LAN & external access:** Copy your same-device address or save your Pockets LAN address directly in the dashboard (no restart needed) for Home Wi-Fi play, or enable the built-in [playit.gg](https://playit.gg) tunnel so players outside your network can join without router port forwarding. Pause or resume the tunnel anytime from the dashboard.
+- **LAN & external access** — Copy a direct connection address or save your Pockets LAN address for Home Wi-Fi play. The **Public** tab walks you through [playit.gg](https://playit.gg) setup for friends outside your network. You can pause or resume the tunnel from the dashboard.
 - **First-run setup & defaults:** Three-step EULA setup on first boot, default Pockets server icon in the Minecraft multiplayer list (preserving any custom `server-icon.png`), password-protected admin controls (`DASHBOARD_PASSWORD`), `OPS`/`WHITELIST` merging on restart, and automatic pre-update snapshots via Pockets.
 
 ## Run in Pockets
@@ -43,13 +43,13 @@ On top of the upstream [`itzg/docker-minecraft-server`](https://github.com/itzg/
 
 ## Connecting from Minecraft Java Edition
 
-Copy an address from the dashboard header or **Join server**, then paste it into Minecraft Java Edition under **Multiplayer → Add Server**.
+Copy an address from the dashboard header or **Join server**, then paste it into Minecraft Java Edition under **Multiplayer → Add Server**. If you opened the dashboard through Tailscale HTTPS, the dashboard URL only opens the web interface. The header stays empty until a saved LAN address or an active public address is available.
 
 - **This device:** Works only on the computer running Pockets. When the server is empty and no shareable address is configured, **Set up sharing** opens the connection controls.
 - **Home Wi-Fi:** Save your Pockets LAN address directly in the dashboard (no restart required) for devices on the same network.
-- **Public:** Uses the configured `playit.gg` tunnel. Pausing hides public copy controls until you choose **Resume**, while Home Wi-Fi invites remain available.
+- **Public** shows [playit.gg setup instructions](#letting-friends-outside-your-network-join-playitgg) even when the dashboard is locked. Once configured, it shows the tunnel address if you set `PLAYIT_ADDRESS`. Pausing hides public copy controls until you choose **Resume**, while Home Wi-Fi invites remain available.
 
-> Note: The companion `web` entrypoint multiplexes both HTTP (for the dashboard and Pockets healthcheck) and raw Minecraft Java Edition TCP traffic on the same port. If you view the dashboard over a Tailscale HTTPS reverse proxy, connect Minecraft game clients using your local IP or Tailscale IP with the Pocket's assigned TCP port instead of the HTTPS proxy URL.
+Direct HTTP and Minecraft Java connections share the Pocket’s assigned TCP port. If your device can reach that port over Tailscale, you can also enter the server’s Tailscale IP and port directly in Minecraft.
 
 ## Switching worlds and versions
 
@@ -98,7 +98,7 @@ Open **Worlds & versions** from the world link at the top of the dashboard, choo
 | `WHITELIST` | `plain` | No | *(empty)* | Comma-separated usernames allowed to join (merged on restart) |
 | `RCON_PASSWORD` | `secret` | Auto-generated | *(auto)* | Pockets generates this password for live controls, player messages, and saving the active world before downloads |
 | `PLAYIT_SECRET_KEY` | `secret` | No | *(empty)* | Optional playit.gg agent secret key for external access without port forwarding |
-| `PLAYIT_ADDRESS` | `plain` | No | *(empty)* | Public playit.gg address to offer for invites while the tunnel is enabled |
+| `PLAYIT_ADDRESS` | `plain` | No | *(empty)* | Tunnel’s public Minecraft address to copy from the **Public** tab and header while the tunnel is enabled |
 | `DASHBOARD_PASSWORD` | `secret` | No | *(auto-generated)* | Unlocks player messaging, live settings, world and version controls, LAN address editing and tunnel management. Server status, the current world and online players stay visible without unlocking |
 
 ## Upstream project
