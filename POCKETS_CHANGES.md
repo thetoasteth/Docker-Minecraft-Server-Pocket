@@ -71,4 +71,9 @@
 - Add dashboard message of the day editor with pen icon when unlocked
 - Add default Pockets server icon for the Minecraft multiplayer server list
 - Release v1.2.0
+- Keep original grass-block icon on the web dashboard without a tile frame when using the default Pockets server icon
+- Show the default message of the day on the dashboard and move the edit pen icon onto the MOTD line
+- Auto-clear the Worlds startup warning once the server comes online and clear stale startup errors on MOTD restart
 - Add Pockets Hub install instructions to README
+- Add per-world datapack installation, live enable/disable, reload diagnostics, and copy/download controls to the dashboard
+- Release v1.3.0

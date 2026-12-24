@@ -39,11 +39,24 @@ const {
   validateWorldSeed,
   parseLevelDatMetadata,
   compareMcVersions,
+  parseZipCentralDirectory,
   importWorldFromZip,
   listWorlds,
   deleteWorld,
   copyWorld,
 } = require("./worlds");
+const {
+  sanitizeDatapackFilename,
+  validateExistingDatapackName,
+  isSafeForRconPackName,
+  parsePackMcmeta,
+  parseRconDatapackList,
+  parseDatapackLogErrors,
+  installDatapackFromZip,
+  listWorldDatapacks,
+  deleteWorldDatapack,
+  copyWorldDatapack,
+} = require("./datapacks");
 
 function crc32(buf) {
   let crc = 0xffffffff;
@@ -1874,8 +1887,10 @@ test("the message of the day names the server unless it is a default", () => {
   assert.equal(title(""), "Minecraft Java Server");
 
   const enabledHtml = renderDashboardHtml({ eulaAccepted: true, motd: "Oakridge SMP" }, "localhost:1");
-  assert.match(enabledHtml, /id="motd-edit-btn"[^>]*admin-only/);
+  assert.match(enabledHtml, /class="motd-row">[\s\S]*?<p id="motd"[^>]*>[\s\S]*?id="motd-edit-btn"[^>]*admin-only/);
   assert.match(enabledHtml, /id="motd-dialog"/);
+  assert.match(enabledHtml, /return isDefault \? lines\.join\(" "\) : lines\.slice\(1\)\.join\(" "\);/);
+  assert.match(enabledHtml, /worldNotice\.dataset\.startupWarn/);
   const setupHtml = renderDashboardHtml({ eulaAccepted: false }, "localhost:1");
   assert.doesNotMatch(setupHtml, /id="motd-edit-btn"/);
 });
@@ -1986,13 +2001,15 @@ test("unlocked dashboard updates message of the day via /api/motd with optional 
     "Env Default Realm\n"
   );
 
-  // Save & restart triggers RCON stop
+  // Save & restart triggers RCON stop and clears stale previous startup errors
+  await fs.promises.writeFile(path.join(dataDir, ".pockets-prev-startup.log"), "[ERROR] Old failure\n", "utf8");
   const saveRestart = await post("motd", { motd: "Castle Club\nSeason 2", restart: true }, auth);
   assert.equal(saveRestart.status, 200);
   const restartBody = await saveRestart.json();
   assert.equal(restartBody.restarting, true);
   assert.equal(restartBody.configuredMotd, "Castle Club\nSeason 2");
   assert.deepEqual(rconCalls, ["stop"]);
+  assert.equal(fs.existsSync(path.join(dataDir, ".pockets-prev-startup.log")), false);
 
   // Once server restarts with new MOTD, pending restart clears
   fakeMcMotd = "Castle Club\nSeason 2";
@@ -2074,4 +2091,448 @@ test("default Pockets Minecraft server-icon.png is a valid 64x64 PNG synced with
   await fs.promises.rm(path.join(dataDir, "server-icon.png"));
   execFileSync("/bin/sh", ["-c", snippet], { env: { PATH: process.env.PATH, ICON: "https://example.com/icon.png" } });
   assert.equal(fs.existsSync(path.join(dataDir, "server-icon.png")), false);
+
+  // /api/status flags the default Pockets icon so the web dashboard keeps its original grass-block icon.
+  const app = createApp({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir,
+    mcHost: "127.0.0.1",
+    mcPort: 1,
+    eula: "true",
+    presenceIntervalMs: 0,
+  });
+  const port = (await app.start()).port;
+  t.after(() => app.stop());
+
+  await fs.promises.writeFile(path.join(dataDir, "server-icon.png"), iconBytes);
+  const defaultRes = await (await fetch(`http://127.0.0.1:${port}/api/status`)).json();
+  assert.equal(defaultRes.defaultServerIcon, true);
+
+  await fs.promises.writeFile(path.join(dataDir, "server-icon.png"), custom);
+  const customRes = await (await fetch(`http://127.0.0.1:${port}/api/status`)).json();
+  assert.equal(customRes.defaultServerIcon, false);
+});
+
+function buildLevelDatWithDataPacks({ versionName = "1.21.5", enabled = ["vanilla"], disabled = [] } = {}) {
+  const nbtStr = (s) => {
+    const b = Buffer.from(s, "utf8");
+    const len = Buffer.alloc(2);
+    len.writeUInt16BE(b.length, 0);
+    return Buffer.concat([len, b]);
+  };
+  const tag = (type, name, payload) => Buffer.concat([Buffer.from([type]), nbtStr(name), payload]);
+  const intBuf = (n) => {
+    const b = Buffer.alloc(4);
+    b.writeInt32BE(n, 0);
+    return b;
+  };
+  const strList = (items) => Buffer.concat([Buffer.from([8]), intBuf(items.length), ...items.map(nbtStr)]);
+  const dpCompound = Buffer.concat([
+    tag(9, "Enabled", strList(enabled)),
+    tag(9, "Disabled", strList(disabled)),
+    Buffer.from([0]),
+  ]);
+  const versionCompound = Buffer.concat([
+    tag(3, "Id", intBuf(4325)),
+    tag(8, "Name", nbtStr(versionName)),
+    Buffer.from([0]),
+  ]);
+  const dataCompound = Buffer.concat([
+    tag(8, "LevelName", nbtStr("Datapack World")),
+    tag(10, "DataPacks", dpCompound),
+    tag(10, "Version", versionCompound),
+    Buffer.from([0]),
+  ]);
+  const root = Buffer.concat([tag(10, "", Buffer.concat([tag(10, "Data", dataCompound), Buffer.from([0])]))]);
+  return zlib.gzipSync(root);
+}
+
+test("datapack helpers validate pack.mcmeta, auto-unwrap nested zips, warn on mismatches, and parse RCON/log output", async (t) => {
+  // Filename sanitization & validation
+  assert.equal(sanitizeDatapackFilename("My Cool Pack (v2).zip"), "My-Cool-Pack-v2.zip");
+  assert.equal(sanitizeDatapackFilename("folder/sub/laser_sword"), "laser_sword.zip");
+  assert.equal(validateExistingDatapackName("cool_pack.zip"), "cool_pack.zip");
+  assert.throws(() => validateExistingDatapackName("../evil.zip"), WorldImportError);
+  assert.throws(() => validateExistingDatapackName(".hidden.zip"), WorldImportError);
+  assert.equal(isSafeForRconPackName("cool_pack.zip"), true);
+  assert.equal(isSafeForRconPackName('bad"pack.zip'), false);
+
+  // pack.mcmeta parsing (classic, text component, supported_formats, 1.21.9+ min/max_format, BOM)
+  const classic = parsePackMcmeta(
+    '\uFEFF{"pack":{"pack_format":48,"supported_formats":[48,71],"description":{"text":"§aSuper ","extra":[{"text":"Swords"}]}}}'
+  );
+  assert.equal(classic.packFormat, 48);
+  assert.equal(classic.minFormat, 48);
+  assert.equal(classic.maxFormat, 71);
+  assert.equal(classic.description, "Super Swords");
+
+  const modern = parsePackMcmeta('{"pack":{"min_format":[88,0],"max_format":[94,0],"description":"Modern Pack"}}');
+  assert.equal(modern.minFormat, 88);
+  assert.equal(modern.maxFormat, 94);
+  assert.equal(modern.description, "Modern Pack");
+
+  assert.throws(() => parsePackMcmeta("{not json"), WorldImportError);
+  assert.throws(() => parsePackMcmeta('{"pack":{}}'), WorldImportError);
+
+  // RCON list parsing & log error extraction
+  const enabledSet = parseRconDatapackList(
+    "There are 3 data pack(s) enabled: [vanilla (built-in)], [file/swords.zip (world)], [file/my_dir (world)]"
+  );
+  assert.deepEqual([...enabledSet].sort(), ["my_dir", "swords.zip"]);
+  const availSet = parseRconDatapackList("There are 1 more data pack(s) available: [file/disabled_pack.zip (world)]");
+  assert.deepEqual([...availSet], ["disabled_pack.zip"]);
+
+  const logChunk = [
+    "[12:00:01] [Server thread/INFO]: Reloading!",
+    "[12:00:01] [Server thread/ERROR]: Failed to load function custom:boom",
+    "[12:00:01] [Server thread/WARN]: Couldn't parse recipe custom:bad_sword: Missing key result",
+    "[12:00:02] [Server thread/INFO]: Done!",
+  ].join("\n");
+  const errors = parseDatapackLogErrors(logChunk);
+  assert.equal(errors.length, 2);
+  assert.match(errors[0], /Failed to load function custom:boom/);
+  assert.match(errors[1], /Couldn't parse recipe custom:bad_sword/);
+
+  // level.dat DataPacks parsing
+  const levelMeta = parseLevelDatMetadata(
+    buildLevelDatWithDataPacks({
+      versionName: "1.21.5",
+      enabled: ["vanilla", "file/active_pack.zip"],
+      disabled: ["file/off_pack.zip"],
+    })
+  );
+  assert.equal(levelMeta.mcVersion, "1.21.5");
+  assert.deepEqual(levelMeta.datapacks, {
+    enabled: ["vanilla", "file/active_pack.zip"],
+    disabled: ["file/off_pack.zip"],
+  });
+
+  // Install, auto-unwrap, reject wrong zip types, and verify warnings
+  const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "mc-dp-unit-"));
+  t.after(() => fs.promises.rm(dataDir, { recursive: true, force: true }));
+  await fs.promises.mkdir(path.join(dataDir, "world"), { recursive: true });
+  await fs.promises.writeFile(
+    path.join(dataDir, "world", "level.dat"),
+    buildLevelDatWithDataPacks({ versionName: "1.21.5", enabled: ["vanilla", "file/nested.zip"], disabled: ["file/legacy.zip"] })
+  );
+
+  // Nested zip auto-unwraps so pack.mcmeta sits at the archive root
+  const nestedZipPath = path.join(dataDir, "tmp-nested.zip");
+  await fs.promises.writeFile(
+    nestedZipPath,
+    buildTestZip([
+      { name: "outer-folder/pack.mcmeta", data: '{"pack":{"pack_format":71,"description":"Nested pack"}}', deflate: true },
+      { name: "outer-folder/data/demo/function/hi.mcfunction", data: "say hi\n", deflate: true },
+    ])
+  );
+  const nestedRes = await installDatapackFromZip({
+    zipPath: nestedZipPath,
+    dataDir,
+    worldName: "world",
+    filename: "nested.zip",
+  });
+  assert.equal(nestedRes.unwrapped, true);
+  assert.equal(nestedRes.warnings.length, 0);
+  const installedZip = path.join(dataDir, "world", "datapacks", "nested.zip");
+  const fh = await fs.promises.open(installedZip, "r");
+  try {
+    const stat = await fh.stat();
+    const entries = await parseZipCentralDirectory(fh, stat.size);
+    assert.ok(entries.some((e) => e.path === "pack.mcmeta"), "unwrapped zip must have pack.mcmeta at root");
+    assert.ok(entries.some((e) => e.path === "data/demo/function/hi.mcfunction"));
+  } finally {
+    await fh.close();
+  }
+
+  // Legacy plural folders + older pack_format + worldgen trigger warnings
+  const legacyZipPath = path.join(dataDir, "tmp-legacy.zip");
+  await fs.promises.writeFile(
+    legacyZipPath,
+    buildTestZip([
+      { name: "pack.mcmeta", data: '{"pack":{"pack_format":26,"description":"Old worldgen"}}' },
+      { name: "data/demo/functions/tick.mcfunction", data: "say old\n" },
+      { name: "data/demo/worldgen/biome/candy.json", data: "{}" },
+    ])
+  );
+  const legacyRes = await installDatapackFromZip({
+    zipPath: legacyZipPath,
+    dataDir,
+    worldName: "world",
+    filename: "legacy.zip",
+  });
+  assert.equal(legacyRes.unwrapped, false);
+  assert.equal(legacyRes.hasWorldgen, true);
+  assert.equal(legacyRes.requiresRestart, true);
+  assert.equal(legacyRes.hasLegacyFolders, true);
+  assert.equal(legacyRes.warnings.length, 3);
+
+  // Reject resource pack (assets/ only)
+  const rpPath = path.join(dataDir, "tmp-rp.zip");
+  await fs.promises.writeFile(
+    rpPath,
+    buildTestZip([
+      { name: "pack.mcmeta", data: '{"pack":{"pack_format":46,"description":"Textures"}}' },
+      { name: "assets/minecraft/textures/item/stick.png", data: "png" },
+    ])
+  );
+  await assert.rejects(
+    () => installDatapackFromZip({ zipPath: rpPath, dataDir, worldName: "world", filename: "rp.zip" }),
+    (err) => err instanceof WorldImportError && err.statusCode === 400 && /Resource Pack/i.test(err.message)
+  );
+
+  // Reject world save
+  const savePath = path.join(dataDir, "tmp-save.zip");
+  await fs.promises.writeFile(
+    savePath,
+    buildTestZip([{ name: "myworld/level.dat", data: buildTestLevelDat() }])
+  );
+  await assert.rejects(
+    () => installDatapackFromZip({ zipPath: savePath, dataDir, worldName: "world", filename: "save.zip" }),
+    (err) => err instanceof WorldImportError && err.statusCode === 400 && /world save/i.test(err.message)
+  );
+
+  // Reject Fabric mod
+  const modPath = path.join(dataDir, "tmp-mod.zip");
+  await fs.promises.writeFile(
+    modPath,
+    buildTestZip([{ name: "fabric.mod.json", data: '{"id":"demo"}' }])
+  );
+  await assert.rejects(
+    () => installDatapackFromZip({ zipPath: modPath, dataDir, worldName: "world", filename: "mod.zip" }),
+    (err) => err instanceof WorldImportError && err.statusCode === 400 && /mod or plugin/i.test(err.message)
+  );
+
+  // List reads saved enabled/disabled state from level.dat
+  const listed = await listWorldDatapacks({ dataDir, worldName: "world" });
+  assert.equal(listed.datapacks.length, 2);
+  const byName = Object.fromEntries(listed.datapacks.map((p) => [p.name, p]));
+  assert.equal(byName["nested.zip"].enabled, true);
+  assert.equal(byName["nested.zip"].stateSource, "saved");
+  assert.equal(byName["legacy.zip"].enabled, false);
+  assert.equal(byName["legacy.zip"].stateSource, "saved");
+
+  // Delete cleans up file
+  const delRes = await deleteWorldDatapack({ dataDir, worldName: "world", packName: "legacy.zip" });
+  assert.equal(delRes.deleted, "legacy.zip");
+  assert.equal(delRes.hasWorldgen, true);
+  assert.equal(fs.existsSync(path.join(dataDir, "world", "datapacks", "legacy.zip")), false);
+});
+
+test("unlocked dashboard manages datapacks via API with live RCON reload, toggle, copy, download, and log errors", async (t) => {
+  const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "mc-dp-api-"));
+  t.after(() => fs.promises.rm(dataDir, { recursive: true, force: true }));
+
+  await fs.promises.mkdir(path.join(dataDir, "world", "datapacks"), { recursive: true });
+  await fs.promises.mkdir(path.join(dataDir, "sandbox"), { recursive: true });
+  await fs.promises.mkdir(path.join(dataDir, "logs"), { recursive: true });
+  await fs.promises.writeFile(path.join(dataDir, "world", "level.dat"), buildLevelDatWithDataPacks({ versionName: "1.21.5" }));
+  await fs.promises.writeFile(path.join(dataDir, "sandbox", "level.dat"), buildLevelDatWithDataPacks({ versionName: "1.21.5" }));
+  await fs.promises.writeFile(path.join(dataDir, ".pockets-running-level"), "world", "utf8");
+  const latestLog = path.join(dataDir, "logs", "latest.log");
+  await fs.promises.writeFile(latestLog, "[10:00:00] [Server thread/INFO]: Done (2.0s)!\n", "utf8");
+
+  // Also place an unpacked folder datapack in world/datapacks to verify directory listing + zip download
+  const dirPack = path.join(dataDir, "world", "datapacks", "unpacked_pack");
+  await fs.promises.mkdir(path.join(dirPack, "data", "demo", "function"), { recursive: true });
+  await fs.promises.writeFile(path.join(dirPack, "pack.mcmeta"), '{"pack":{"pack_format":71,"description":"Folder pack"}}');
+  await fs.promises.writeFile(path.join(dirPack, "data", "demo", "function", "go.mcfunction"), "say go\n");
+
+  const rconCommands = [];
+  const enabledPacks = new Set(["unpacked_pack"]);
+  const availablePacks = new Set();
+  let appendReloadError = false;
+
+  const app = createApp({
+    host: "127.0.0.1",
+    port: 0,
+    dataDir,
+    mcHost: "127.0.0.1",
+    mcPort: 1,
+    eula: "true",
+    version: "1.21.5",
+    level: "world",
+    dashboardPassword: "pw",
+    rconPassword: "rcon",
+    datapackLogSettleMs: 0,
+    presenceIntervalMs: 0,
+    sendRcon: async ({ command }) => {
+      rconCommands.push(command);
+      if (command === "datapack list enabled") {
+        const items = ["[vanilla (built-in)]", ...[...enabledPacks].map((n) => `[file/${n} (world)]`)];
+        return `There are ${items.length} data pack(s) enabled: ${items.join(", ")}`;
+      }
+      if (command === "datapack list available") {
+        if (!availablePacks.size) return "There are no more data packs available";
+        const items = [...availablePacks].map((n) => `[file/${n} (world)]`);
+        return `There are ${items.length} more data pack(s) available: ${items.join(", ")}`;
+      }
+      if (command === "reload") {
+        if (appendReloadError) {
+          await fs.promises.appendFile(
+            latestLog,
+            "[10:01:00] [Server thread/ERROR]: Failed to load function ai:broken\n",
+            "utf8"
+          );
+          appendReloadError = false;
+        }
+        return "Reloading!";
+      }
+      const m = command.match(/^datapack (enable|disable) "file\/(.+)"$/);
+      if (m) {
+        const [, op, name] = m;
+        if (op === "disable") {
+          enabledPacks.delete(name);
+          availablePacks.add(name);
+          return `Disabled data pack [file/${name} (world)]`;
+        }
+        availablePacks.delete(name);
+        enabledPacks.add(name);
+        return `Enabled data pack [file/${name} (world)]`;
+      }
+      return "";
+    },
+  });
+  const port = (await app.start()).port;
+  t.after(() => app.stop());
+  const base = `http://127.0.0.1:${port}/api/`;
+
+  // Locked requests are rejected
+  assert.equal((await fetch(base + "worlds/world/datapacks")).status, 401);
+
+  const unlock = await fetch(base + "session", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: `http://127.0.0.1:${port}` },
+    body: JSON.stringify({ password: "pw" }),
+  });
+  assert.equal(unlock.status, 200);
+  const auth = { Cookie: unlock.headers.get("set-cookie").split(";")[0], Origin: `http://127.0.0.1:${port}` };
+
+  // Cross-site write blocked
+  const xsite = await fetch(base + "worlds/world/datapacks/reload", {
+    method: "POST",
+    headers: { ...auth, "Sec-Fetch-Site": "cross-site" },
+  });
+  assert.equal(xsite.status, 403);
+
+  // Upload a datapack to the active world -> reloads and captures latest.log error
+  const aiZip = buildTestZip([
+    { name: "pack.mcmeta", data: '{"pack":{"pack_format":71,"description":"AI Addition"}}', deflate: true },
+    { name: "data/ai/function/broken.mcfunction", data: "invalid_cmd\n", deflate: true },
+  ]);
+  enabledPacks.add("ai-pack.zip");
+  appendReloadError = true;
+  const uploadRes = await fetch(base + "worlds/world/datapacks?filename=ai%20pack.zip", {
+    method: "POST",
+    headers: { ...auth, "Content-Type": "application/zip" },
+    body: aiZip,
+  });
+  assert.equal(uploadRes.status, 201);
+  const uploadBody = await uploadRes.json();
+  assert.equal(uploadBody.ok, true);
+  assert.equal(uploadBody.datapack.name, "ai-pack.zip");
+  assert.equal(uploadBody.reloaded, true);
+  assert.equal(uploadBody.reloadErrors.length, 1);
+  assert.match(uploadBody.reloadErrors[0], /Failed to load function ai:broken/);
+
+  // Re-uploading without overwrite returns 409 { exists: true }
+  const dupRes = await fetch(base + "worlds/world/datapacks?filename=ai-pack.zip", {
+    method: "POST",
+    headers: { ...auth, "Content-Type": "application/zip" },
+    body: aiZip,
+  });
+  assert.equal(dupRes.status, 409);
+  const dupBody = await dupRes.json();
+  assert.equal(dupBody.exists, true);
+  assert.equal(dupBody.name, "ai-pack.zip");
+
+  // Re-uploading with overwrite=true replaces in place
+  const updRes = await fetch(base + "worlds/world/datapacks?filename=ai-pack.zip&overwrite=true", {
+    method: "POST",
+    headers: { ...auth, "Content-Type": "application/zip" },
+    body: aiZip,
+  });
+  assert.equal(updRes.status, 200);
+  const updBody = await updRes.json();
+  assert.equal(updBody.datapack.replaced, true);
+
+  // List worlds includes datapackCount
+  const worldsRes = await (await fetch(base + "worlds", { headers: auth })).json();
+  const activeWorld = worldsRes.worlds.find((w) => w.name === "world");
+  assert.equal(activeWorld.datapackCount, 2);
+
+  // List datapacks returns live RCON status
+  const listRes = await (await fetch(base + "worlds/world/datapacks", { headers: auth })).json();
+  assert.equal(listRes.active, true);
+  assert.equal(listRes.rconAvailable, true);
+  assert.equal(listRes.datapacks.length, 2);
+
+  // Toggle disable & enable on active world
+  const disRes = await fetch(base + "worlds/world/datapacks/ai-pack.zip/toggle", {
+    method: "POST",
+    headers: { ...auth, "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: false }),
+  });
+  assert.equal(disRes.status, 200);
+  assert.equal((await disRes.json()).enabled, false);
+  assert.ok(rconCommands.includes('datapack disable "file/ai-pack.zip"'));
+
+  const enRes = await fetch(base + "worlds/world/datapacks/ai-pack.zip/toggle", {
+    method: "POST",
+    headers: { ...auth, "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: true }),
+  });
+  assert.equal(enRes.status, 200);
+  assert.equal((await enRes.json()).enabled, true);
+
+  // Copy datapack to inactive world
+  const copyRes = await fetch(base + "worlds/world/datapacks/ai-pack.zip/copy", {
+    method: "POST",
+    headers: { ...auth, "Content-Type": "application/json" },
+    body: JSON.stringify({ targetWorld: "sandbox" }),
+  });
+  assert.equal(copyRes.status, 200);
+  assert.equal(fs.existsSync(path.join(dataDir, "sandbox", "datapacks", "ai-pack.zip")), true);
+
+  // Toggle on inactive world is rejected cleanly with 409
+  const inactiveToggle = await fetch(base + "worlds/sandbox/datapacks/ai-pack.zip/toggle", {
+    method: "POST",
+    headers: { ...auth, "Content-Type": "application/json" },
+    body: JSON.stringify({ enabled: false }),
+  });
+  assert.equal(inactiveToggle.status, 409);
+
+  // Download both .zip pack and unpacked folder pack as valid zip files
+  const dlZip = await fetch(base + "worlds/world/datapacks/ai-pack.zip/download", { headers: auth });
+  assert.equal(dlZip.status, 200);
+  assert.equal(dlZip.headers.get("content-type"), "application/zip");
+  const dlZipBuf = Buffer.from(await dlZip.arrayBuffer());
+  assert.equal(dlZipBuf[0], 0x50);
+  assert.equal(dlZipBuf[1], 0x4b);
+
+  const dlDir = await fetch(base + "worlds/world/datapacks/unpacked_pack/download", { headers: auth });
+  assert.equal(dlDir.status, 200);
+  const dlDirPath = path.join(dataDir, "downloaded-dir.zip");
+  await fs.promises.writeFile(dlDirPath, Buffer.from(await dlDir.arrayBuffer()));
+  const dlFh = await fs.promises.open(dlDirPath, "r");
+  try {
+    const dlEntries = await parseZipCentralDirectory(dlFh, (await dlFh.stat()).size);
+    assert.ok(dlEntries.some((e) => e.path === "pack.mcmeta"));
+    assert.ok(dlEntries.some((e) => e.path === "data/demo/function/go.mcfunction"));
+  } finally {
+    await dlFh.close();
+  }
+
+  // Manual reload endpoint
+  const reloadRes = await fetch(base + "worlds/world/datapacks/reload", { method: "POST", headers: auth });
+  assert.equal(reloadRes.status, 200);
+  assert.equal((await reloadRes.json()).reloaded, true);
+
+  // Delete pack on active world triggers reload
+  const delRes = await fetch(base + "worlds/world/datapacks/ai-pack.zip", { method: "DELETE", headers: auth });
+  assert.equal(delRes.status, 200);
+  const delBody = await delRes.json();
+  assert.equal(delBody.deleted, "ai-pack.zip");
+  assert.equal(delBody.reloaded, true);
+  assert.equal(fs.existsSync(path.join(dataDir, "world", "datapacks", "ai-pack.zip")), false);
 });

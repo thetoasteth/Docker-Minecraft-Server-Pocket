@@ -2,7 +2,7 @@ FROM docker.io/library/node:24-alpine
 
 WORKDIR /app
 
-COPY --chown=node:node mc-protocol.js worlds.js avatars.js rcon.js zip-export.js campfire.js server.js ./
+COPY --chown=node:node mc-protocol.js worlds.js datapacks.js avatars.js rcon.js zip-export.js campfire.js server.js ./
 COPY --chown=node:node brand ./brand
 
 USER node

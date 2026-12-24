@@ -183,6 +183,7 @@ function parseLevelDatMetadata(rawBuf) {
     let mcVersion = null;
     let dataVersion = null;
     let isSnapshot = false;
+    let datapacks = null;
 
     while (offset < buf.length) {
       const tagType = readUInt8();
@@ -210,6 +211,37 @@ function parseLevelDatMetadata(rawBuf) {
                 skipPayload(verTag, 3);
               }
             }
+          } else if (dataTag === 10 && dataName === "DataPacks") {
+            const enabled = [];
+            const disabled = [];
+            while (offset < buf.length) {
+              const dpTag = readUInt8();
+              if (dpTag === 0) break;
+              const dpName = readString();
+              if (dpTag === 9 && (dpName === "Enabled" || dpName === "Disabled")) {
+                const elemType = readUInt8();
+                const count = readInt32();
+                if (count < 0) throw new RangeError("Negative list length");
+                if (elemType === 8) {
+                  const target = dpName === "Enabled" ? enabled : disabled;
+                  for (let i = 0; i < count; i += 1) {
+                    const entryName = readString();
+                    if (target.length < 512) target.push(entryName);
+                  }
+                } else if (count > 0 && elemType !== 0) {
+                  if (NBT_FIXED_SIZES[elemType]) {
+                    skipBytes(count * NBT_FIXED_SIZES[elemType]);
+                  } else {
+                    for (let i = 0; i < count; i += 1) {
+                      skipPayload(elemType, 4);
+                    }
+                  }
+                }
+              } else {
+                skipPayload(dpTag, 3);
+              }
+            }
+            datapacks = { enabled, disabled };
           } else if (dataTag === 3 && dataName === "DataVersion" && dataVersion === null) {
             const id = readInt32();
             if (id > 0) dataVersion = id;
@@ -222,8 +254,8 @@ function parseLevelDatMetadata(rawBuf) {
       skipPayload(tagType, 1);
     }
 
-    if (!mcVersion && dataVersion === null) return null;
-    return { mcVersion, dataVersion, isSnapshot };
+    if (!mcVersion && dataVersion === null && !datapacks) return null;
+    return datapacks ? { mcVersion, dataVersion, isSnapshot, datapacks } : { mcVersion, dataVersion, isSnapshot };
   } catch (_err) {
     return null;
   }
@@ -695,6 +727,30 @@ function getWorldSize(worldPath) {
   return size;
 }
 
+async function countWorldDatapacks(worldPath) {
+  const dpDir = path.join(worldPath, "datapacks");
+  let entries;
+  try {
+    entries = await fs.promises.readdir(dpDir, { withFileTypes: true });
+  } catch (_err) {
+    return 0;
+  }
+  let count = 0;
+  for (const entry of entries) {
+    if (entry.name.startsWith(".")) continue;
+    if (entry.isFile() && entry.name.toLowerCase().endsWith(".zip")) {
+      count += 1;
+    } else if (entry.isDirectory()) {
+      const hasMeta = await fs.promises
+        .lstat(path.join(dpDir, entry.name, "pack.mcmeta"))
+        .then((s) => s.isFile())
+        .catch(() => false);
+      if (hasMeta) count += 1;
+    }
+  }
+  return count;
+}
+
 async function listWorlds(dataDir, activeLevel = "world", selectedLevel = activeLevel, { includeSize = false } = {}) {
   const nextLevel = selectedLevel || activeLevel;
   let canImport = false;
@@ -724,7 +780,7 @@ async function listWorlds(dataDir, activeLevel = "world", selectedLevel = active
       continue;
     }
 
-    const [hasNether, hasEnd, regionFiles, meta, sizeBytes] = await Promise.all([
+    const [hasNether, hasEnd, regionFiles, meta, sizeBytes, datapackCount] = await Promise.all([
       fs.promises
         .stat(path.join(worldPath, "DIM-1"))
         .then((s) => s.isDirectory())
@@ -739,6 +795,7 @@ async function listWorlds(dataDir, activeLevel = "world", selectedLevel = active
         .catch(() => 0),
       readWorldMetadata(path.join(worldPath, "level.dat")),
       includeSize ? getWorldSize(worldPath) : null,
+      countWorldDatapacks(worldPath),
     ]);
 
     worlds.push({
@@ -752,6 +809,7 @@ async function listWorlds(dataDir, activeLevel = "world", selectedLevel = active
       hasEnd,
       regionFiles,
       sizeBytes,
+      datapackCount,
       updatedAt: levelStat.mtime.toISOString(),
     });
   }
@@ -926,9 +984,13 @@ module.exports = {
   parseReleaseVersion,
   compareMcVersions,
   normalizeZipPath,
+  isIgnoredArchiveEntry,
   parseZipCentralDirectory,
+  extractEntryToFile,
   selectWorldEntries,
   importWorldFromZip,
+  countWorldDatapacks,
+  measureDir,
   listWorlds,
   deleteWorld,
   copyWorld,

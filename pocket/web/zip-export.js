@@ -119,11 +119,12 @@ async function* deflateLargeFile(full, totals) {
   }
 }
 
-// Streams `sourceDir` as a .zip whose files sit under a single `rootName` folder. Nothing is buffered beyond one small file.
-async function* zipDirectory(sourceDir, rootName) {
+// Streams `sourceDir` as a .zip whose files sit under `rootName/` (or at the archive root when `rootName` is empty). Nothing is buffered beyond one small file.
+async function* zipDirectory(sourceDir, rootName = "") {
   const entries = [];
   let offset = 0;
-  for await (const file of walkFiles(sourceDir, `${rootName}/`)) {
+  const prefix = rootName ? `${rootName}/` : "";
+  for await (const file of walkFiles(sourceDir, prefix)) {
     const stat = await fs.promises.stat(file.full);
     const entry = { name: Buffer.from(file.name, "utf8"), stamp: dosDateTime(stat.mtime), offset, flags: FLAG_UTF8, method: 0 };
     if (stat.size <= SMALL_FILE_BYTES) {

@@ -29,6 +29,21 @@ const {
   copyWorld,
   streamRequestToTempZip,
 } = require("./worlds");
+const {
+  DEFAULT_MAX_DATAPACK_UPLOAD_BYTES,
+  DEFAULT_MAX_DATAPACK_EXTRACTED_BYTES,
+  DEFAULT_MAX_DATAPACK_ENTRIES,
+  sanitizeDatapackFilename,
+  validateExistingDatapackName,
+  isSafeForRconPackName,
+  parseRconDatapackList,
+  parseDatapackLogErrors,
+  listWorldDatapacks,
+  installDatapackFromZip,
+  deleteWorldDatapack,
+  copyWorldDatapack,
+  resolveDatapackDownload,
+} = require("./datapacks");
 
 const STATUS_CACHE_TTL_MS = 2000;
 const PRESENCE_INTERVAL_MS = 30 * 1000;
@@ -46,9 +61,9 @@ const BRAND_DIR = path.join(__dirname, "brand");
 const POCKETS_EDITION_DARK_SVG = fs.readFileSync(path.join(BRAND_DIR, "pockets-edition-dark.svg"), "utf8");
 const MONO_FONT = fs.readFileSync(path.join(BRAND_DIR, "jetbrains-mono.woff2"));
 const POCKETS_EDITION_LIGHT_SVG = fs.readFileSync(path.join(BRAND_DIR, "pockets-edition-light.svg"), "utf8");
+const DEFAULT_SERVER_ICON_PNG = fs.readFileSync(path.join(BRAND_DIR, "server-icon.png"));
 
-const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="10" fill="#181818"/>
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="8 8 48 48" shape-rendering="crispEdges">
   <rect x="8" y="8" width="48" height="16" fill="#6BCB8B"/>
   <rect x="8" y="24" width="12" height="8" fill="#6BCB8B"/>
   <rect x="32" y="24" width="12" height="8" fill="#6BCB8B"/>
@@ -1114,7 +1129,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       .hero-card h1 { font-size: 1.06rem; }
     }
     @media (max-width: 420px) {
-      .hero-card .brand img { width: 40px; height: 40px; }
+      .hero-card .brand img { width: 36px; height: 36px; }
     }
     .setup-card {
       border-color: var(--warn-border);
@@ -1141,12 +1156,12 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       gap: 6px 12px;
       flex-wrap: wrap;
     }
-    .server-name-wrap {
-      display: inline-flex;
+    .motd-row {
+      display: flex;
       align-items: center;
-      gap: 6px;
+      gap: 4px;
+      margin-top: 4px;
       min-width: 0;
-      max-width: 100%;
     }
     .motd-edit-btn {
       display: inline-grid;
@@ -1155,9 +1170,10 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       background: transparent;
       color: var(--muted);
       border-color: transparent;
-      padding: 4px;
-      min-height: 28px;
-      min-width: 28px;
+      padding: 3px;
+      margin: -2px 0;
+      min-height: 24px;
+      min-width: 24px;
     }
     .motd-edit-btn:hover { color: var(--text); }
     .motd-edit-btn.pending { color: #f5cd79; }
@@ -1169,12 +1185,10 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     }
     .brand img {
       flex: none;
-      width: 48px;
-      height: 48px;
-      border-radius: var(--radius);
+      width: 42px;
+      height: 42px;
+      border-radius: 6px;
       image-rendering: pixelated;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
     }
     h1 {
       margin: 0;
@@ -1187,9 +1201,10 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     a.world-link.needs { color: #f5cd79; }
     #worlds-card { scroll-margin-top: 16px; }
     .motd {
-      margin: 4px 0 0;
+      margin: 0;
       color: var(--muted);
       font-size: 0.92rem;
+      line-height: 1.35;
     }
     .card-head {
       display: flex;
@@ -2294,8 +2309,150 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     .is-down .hero-join .addr, .is-down .connect-box .addr { color: var(--muted); font-weight: 400; }
     .player-add { flex: none; padding: 4px 10px; font-size: 0.78rem; }
     #players-notice.visible { margin-bottom: 10px; }
-    .world-row .actions button.world-download { flex: none; display: grid; place-items: center; padding: 9px; background: transparent; border-color: transparent; color: var(--muted); }
-    .world-row .actions button.world-download:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+    .world-row .actions button.world-download,
+    .world-row .actions button.world-datapacks { flex: none; display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 9px; background: transparent; border-color: transparent; color: var(--muted); }
+    .world-row .actions button.world-download:hover,
+    .world-row .actions button.world-datapacks:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+    .world-row.active .actions button.world-datapacks { color: var(--live-muted); }
+    .world-row.active .actions button.world-datapacks:hover { color: var(--text); background: var(--live-tint); }
+    .dp-count {
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--brand-dim);
+      border: 1px solid var(--brand-border);
+      color: var(--brand);
+    }
+    dialog.datapacks-dialog {
+      max-width: 600px;
+      max-height: min(86vh, 760px);
+      overflow: auto;
+    }
+    .dp-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .dp-title-group {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .dp-head .actions {
+      gap: 8px;
+    }
+    .dp-drop-zone {
+      margin-top: 0;
+    }
+    .dp-list {
+      display: grid;
+      gap: 10px;
+    }
+    .dp-row {
+      display: grid;
+      gap: 8px;
+      padding: 12px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+    .dp-row.is-disabled {
+      opacity: 0.76;
+    }
+    .dp-row-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .dp-name-line {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+    .dp-name {
+      font-family: var(--mono);
+      font-weight: 600;
+      font-size: 0.88rem;
+      word-break: break-word;
+    }
+    .dp-desc {
+      font-size: 0.84rem;
+      color: var(--text);
+      line-height: 1.4;
+    }
+    .dp-meta {
+      font-size: 0.76rem;
+      color: var(--muted);
+    }
+    .dp-warnings {
+      display: grid;
+      gap: 4px;
+    }
+    .dp-warning-item {
+      font-size: 0.78rem;
+      line-height: 1.4;
+      color: #f5cd79;
+      background: var(--warn-dim);
+      border: 1px solid var(--warn-border);
+      border-radius: var(--radius-sm);
+      padding: 6px 9px;
+    }
+    .dp-warning-item.err {
+      color: #f5b3b3;
+      background: var(--err-dim);
+      border-color: rgba(224, 108, 108, 0.4);
+    }
+    .dp-row-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .dp-row-actions .dp-spacer { flex: 1; }
+    .dp-icon-btn {
+      flex: none;
+      display: inline-grid;
+      place-items: center;
+      padding: 7px 9px;
+      background: transparent;
+      border-color: transparent;
+      color: var(--muted);
+    }
+    .dp-icon-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+    .dp-icon-btn.danger:hover { color: #f59b9b; background: var(--err-dim); }
+    .dp-copy-form {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      padding-top: 6px;
+      border-top: 1px solid var(--border);
+    }
+    .dp-copy-form select {
+      flex: 1 1 150px;
+      height: 34px;
+      background: #171a18;
+      color: var(--text);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--radius-sm);
+      padding: 0 10px;
+      font-size: 0.82rem;
+    }
+    .dp-log-box {
+      display: grid;
+      gap: 6px;
+    }
+    .dp-log-box .label { color: #f5cd79; }
         body.setup #join-card, body.setup #server-settings-card, body.setup #access-card { display: none; }
     body.setup .dashboard-grid { grid-template-columns: minmax(0, 1fr); }
     .worlds-expand { display: none; width: 100%; margin-top: 10px; }
@@ -2323,16 +2480,16 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           <img id="server-icon" src="/favicon.svg" alt="">
           <div class="brand-text">
             <div class="server-title">
-              <span class="server-name-wrap">
-                <h1 id="server-name">${escapeHtml(serverName || "Minecraft Java Server")}</h1>
-                ${config.eulaAccepted ? `<button id="motd-edit-btn" class="motd-edit-btn admin-only${motdPendingRestart ? " pending" : ""}" type="button" title="${motdPendingRestart ? "Message of the day saved — applies on next restart" : "Edit message of the day"}" aria-label="Edit message of the day">${penIcon}</button>` : ""}
-              </span>
+              <h1 id="server-name">${escapeHtml(serverName || "Minecraft Java Server")}</h1>
               <span id="server-status" class="${initialStatus}" role="status">
                 <span class="dot"></span>
                 <span id="status-text">${escapeHtml(initialStatusText)}</span>
               </span>
             </div>
-            <p id="motd" class="motd">${escapeHtml(initialMotd)}</p>
+            <div class="motd-row">
+              <p id="motd" class="motd">${escapeHtml(initialMotd)}</p>
+              ${config.eulaAccepted ? `<button id="motd-edit-btn" class="motd-edit-btn admin-only${motdPendingRestart ? " pending" : ""}" type="button" title="${motdPendingRestart ? "Message of the day saved — applies on next restart" : "Edit message of the day"}" aria-label="Edit message of the day">${penIcon}</button>` : ""}
+            </div>
           </div>
         </div>
         ${config.eulaAccepted ? heroJoinHtml : ""}
@@ -2616,6 +2773,43 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     </form>
   </dialog>
 
+  <dialog id="datapacks-dialog" class="upgrade-dialog datapacks-dialog" aria-labelledby="dp-dialog-title">
+    <div class="upgrade-dialog-stack">
+      <div class="dp-head">
+        <div class="dp-title-group">
+          <h3 id="dp-dialog-title">Datapacks</h3>
+          <span id="dp-world-tag" class="tag version"></span>
+          <span id="dp-active-tag" class="tag active" hidden>Active</span>
+        </div>
+        <div class="actions">
+          <button id="dp-reload-btn" type="button" hidden>Reload</button>
+          <button id="dp-close-btn" type="button">Close</button>
+        </div>
+      </div>
+
+      <input id="dp-file-input" type="file" accept=".zip,application/zip" multiple hidden>
+      <button id="dp-drop-btn" class="quick-import dp-drop-zone" type="button">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
+        <span>Drop a datapack <code>.zip</code> here or <strong>browse</strong><small id="dp-drop-hint">Installs into this world's datapacks folder · nested folders are unwrapped automatically</small></span>
+      </button>
+
+      <div id="dp-progress-wrap" class="progress-wrap">
+        <div id="dp-progress-label" class="world-sub">Uploading…</div>
+        <div class="progress-track"><div id="dp-progress-fill" class="progress-fill"></div></div>
+      </div>
+
+      <div id="dp-notice" class="inline-notice" role="status"></div>
+
+      <div id="dp-log-box" class="dp-log-box" hidden>
+        <div class="label">Recent reload warnings / errors</div>
+        <pre id="dp-log-pre" class="startup-log"></pre>
+      </div>
+
+      <p id="dp-mode-hint" class="hint" hidden></p>
+      <div id="dp-list" class="dp-list"></div>
+    </div>
+  </dialog>
+
   <script>
     (function () {
       var EULA_ACCEPTED = ${config.eulaAccepted ? "true" : "false"};
@@ -2675,12 +2869,13 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         motdEditBtn.disabled = Boolean(typeof pendingSwitch !== "undefined" && pendingSwitch);
       }
 
-      // The first line of the message of the day is the heading; returns any second line.
+      // The first line of the message of the day is the heading unless it's a default; returns the subtitle line.
       function applyServerName(motd) {
         var lines = String(motd || "").split(String.fromCharCode(10)).map(function (l) { return l.trim(); }).filter(Boolean);
-        serverName = ${DEFAULT_MOTD_RE}.test(lines[0] || "") ? "" : lines[0];
+        var isDefault = ${DEFAULT_MOTD_RE}.test(lines[0] || "");
+        serverName = isDefault ? "" : lines[0];
         serverNameEl.textContent = serverName || "Minecraft Java Server";
-        return lines.slice(1).join(" ");
+        return isDefault ? lines.join(" ") : lines.slice(1).join(" ");
       }
 
       function setPageTitle(text) {
@@ -3173,6 +3368,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       }
       function setInlineNotice(el, kind, message) {
         if (!el) return;
+        delete el.dataset.startupWarn;
         clearTimeout(noticeTimers.get(el));
         noticeTimers.delete(el);
         if (!message) {
@@ -3678,6 +3874,521 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       });
 
       var preparingDownload = false;
+      var dpDialog = document.getElementById("datapacks-dialog");
+      var dpWorldTag = document.getElementById("dp-world-tag");
+      var dpActiveTag = document.getElementById("dp-active-tag");
+      var dpReloadBtn = document.getElementById("dp-reload-btn");
+      var dpCloseBtn = document.getElementById("dp-close-btn");
+      var dpFileInput = document.getElementById("dp-file-input");
+      var dpDropBtn = document.getElementById("dp-drop-btn");
+      var dpDropHint = document.getElementById("dp-drop-hint");
+      var dpProgressWrap = document.getElementById("dp-progress-wrap");
+      var dpProgressLabel = document.getElementById("dp-progress-label");
+      var dpProgressFill = document.getElementById("dp-progress-fill");
+      var dpNotice = document.getElementById("dp-notice");
+      var dpLogBox = document.getElementById("dp-log-box");
+      var dpLogPre = document.getElementById("dp-log-pre");
+      var dpModeHint = document.getElementById("dp-mode-hint");
+      var dpListEl = document.getElementById("dp-list");
+      var dpState = { worldName: "", data: null, uploading: false, busy: false, maxUploadBytes: 64 * 1024 * 1024 };
+
+      function showDpLogErrors(lines) {
+        if (Array.isArray(lines) && lines.length) {
+          dpLogPre.textContent = lines.join("\\n");
+          dpLogBox.hidden = false;
+        } else {
+          dpLogPre.textContent = "";
+          dpLogBox.hidden = true;
+        }
+      }
+
+      function setDpBusy(busy) {
+        dpState.busy = Boolean(busy);
+        dpDropBtn.disabled = dpState.busy || dpState.uploading;
+        dpReloadBtn.disabled = dpState.busy || dpState.uploading;
+        dpListEl.querySelectorAll("button, select").forEach(function (el) {
+          el.disabled = dpState.busy || dpState.uploading;
+        });
+      }
+
+      function renderDatapacksList(data) {
+        dpState.data = data;
+        if (data && data.maxUploadBytes) dpState.maxUploadBytes = data.maxUploadBytes;
+        dpWorldTag.textContent = data.worldName + (data.mcVersion ? " · " + data.mcVersion : "");
+        dpActiveTag.hidden = !data.active;
+        dpReloadBtn.hidden = !(data.active && data.rconAvailable);
+        dpDropHint.textContent =
+          "Up to " + formatBytes(dpState.maxUploadBytes) + " per .zip · nested folders are unwrapped automatically";
+
+        if (!data.active) {
+          dpModeHint.textContent = "This world isn't currently running. You can install, copy, download, or delete packs here; switch to this world to toggle them live.";
+          dpModeHint.hidden = false;
+        } else if (!data.rconAvailable) {
+          dpModeHint.textContent = "Server is offline or still starting. New packs will load when the server is running.";
+          dpModeHint.hidden = false;
+        } else {
+          dpModeHint.textContent = "Changes apply live via /reload (worldgen and dimension packs still require a server restart).";
+          dpModeHint.hidden = false;
+        }
+
+        dpListEl.textContent = "";
+        var packs = Array.isArray(data.datapacks) ? data.datapacks : [];
+        if (!packs.length) {
+          var empty = document.createElement("div");
+          empty.className = "hint";
+          empty.textContent = "No datapacks installed in this world yet. Drop a datapack .zip above to install one.";
+          dpListEl.appendChild(empty);
+          return;
+        }
+
+        var otherWorlds = (worldData && Array.isArray(worldData.worlds) ? worldData.worlds : []).filter(function (w) {
+          return w.name !== data.worldName;
+        });
+
+        packs.forEach(function (p) {
+          var row = document.createElement("div");
+          row.className = "dp-row" + (!p.enabled && p.stateSource !== "pending" ? " is-disabled" : "");
+
+          var head = document.createElement("div");
+          head.className = "dp-row-head";
+          var nameLine = document.createElement("div");
+          nameLine.className = "dp-name-line";
+
+          var nameEl = document.createElement("span");
+          nameEl.className = "dp-name";
+          nameEl.textContent = p.name;
+          nameLine.appendChild(nameEl);
+
+          if (p.kind === "dir") {
+            var dirTag = document.createElement("span");
+            dirTag.className = "tag";
+            dirTag.textContent = "Folder";
+            nameLine.appendChild(dirTag);
+          }
+
+          var statusTag = document.createElement("span");
+          if (p.stateSource === "pending") {
+            statusTag.className = "tag pending";
+            statusTag.textContent = "Loads on start";
+          } else if (p.stateSource === "unloaded") {
+            statusTag.className = "tag warn";
+            statusTag.textContent = "Not loaded";
+          } else if (p.enabled) {
+            statusTag.className = "tag active";
+            statusTag.textContent = "Enabled";
+          } else {
+            statusTag.className = "tag";
+            statusTag.textContent = "Disabled";
+          }
+          nameLine.appendChild(statusTag);
+          head.appendChild(nameLine);
+          row.appendChild(head);
+
+          if (p.description) {
+            var descEl = document.createElement("div");
+            descEl.className = "dp-desc";
+            descEl.textContent = p.description;
+            row.appendChild(descEl);
+          }
+
+          var metaParts = [];
+          if (p.sizeBytes) metaParts.push(formatBytes(p.sizeBytes));
+          if (p.minFormat !== null && p.maxFormat !== null) {
+            metaParts.push("format " + (p.minFormat === p.maxFormat ? p.minFormat : p.minFormat + "–" + p.maxFormat));
+          } else if (p.packFormat !== null) {
+            metaParts.push("format " + p.packFormat);
+          }
+          if (metaParts.length) {
+            var metaEl = document.createElement("div");
+            metaEl.className = "dp-meta";
+            metaEl.textContent = metaParts.join(" • ");
+            row.appendChild(metaEl);
+          }
+
+          if (p.parseError || (Array.isArray(p.warnings) && p.warnings.length)) {
+            var warnWrap = document.createElement("div");
+            warnWrap.className = "dp-warnings";
+            if (p.parseError) {
+              var errItem = document.createElement("div");
+              errItem.className = "dp-warning-item err";
+              errItem.textContent = p.parseError;
+              warnWrap.appendChild(errItem);
+            }
+            (p.warnings || []).forEach(function (wText) {
+              var wItem = document.createElement("div");
+              wItem.className = "dp-warning-item";
+              wItem.textContent = wText;
+              warnWrap.appendChild(wItem);
+            });
+            row.appendChild(warnWrap);
+          }
+
+          var actions = document.createElement("div");
+          actions.className = "dp-row-actions";
+
+          if (data.active && data.rconAvailable && p.canRconToggle) {
+            var toggleBtn = document.createElement("button");
+            toggleBtn.type = "button";
+            toggleBtn.className = "toggle-pill" + (p.enabled ? " active" : "");
+            toggleBtn.setAttribute("aria-pressed", String(Boolean(p.enabled)));
+            toggleBtn.textContent = p.enabled ? "Enabled · Disable" : "Disabled · Enable";
+            toggleBtn.addEventListener("click", async function () {
+              setDpBusy(true);
+              setInlineNotice(dpNotice, "ok", (p.enabled ? "Disabling " : "Enabling ") + p.name + "…");
+              try {
+                var res = await fetch(
+                  "/api/worlds/" + encodeURIComponent(data.worldName) + "/datapacks/" + encodeURIComponent(p.name) + "/toggle",
+                  {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json", Accept: "application/json" },
+                    body: JSON.stringify({ enabled: !p.enabled })
+                  }
+                );
+                var body = await res.json();
+                if (!res.ok) {
+                  handleLockedResponse(res.status);
+                  throw new Error((body && body.error) || "HTTP " + res.status);
+                }
+                showDpLogErrors(body.reloadErrors);
+                setInlineNotice(dpNotice, body.reloadErrors && body.reloadErrors.length ? "warn" : "ok", body.message);
+                await refreshDatapacks(data.worldName, true);
+              } catch (err) {
+                setInlineNotice(dpNotice, "err", err && err.message ? err.message : "Could not toggle datapack.");
+              } finally {
+                setDpBusy(false);
+              }
+            });
+            actions.appendChild(toggleBtn);
+          }
+
+          var copyForm = null;
+          if (otherWorlds.length > 0) {
+            var copyToggleBtn = document.createElement("button");
+            copyToggleBtn.type = "button";
+            copyToggleBtn.textContent = "Copy to…";
+            copyToggleBtn.addEventListener("click", function () {
+              if (copyForm) copyForm.hidden = !copyForm.hidden;
+            });
+            actions.appendChild(copyToggleBtn);
+          }
+
+          var spacer = document.createElement("span");
+          spacer.className = "dp-spacer";
+          actions.appendChild(spacer);
+
+          var dlBtn = document.createElement("button");
+          dlBtn.type = "button";
+          dlBtn.className = "dp-icon-btn";
+          dlBtn.title = "Download " + p.name;
+          dlBtn.setAttribute("aria-label", dlBtn.title);
+          dlBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>';
+          dlBtn.addEventListener("click", function () {
+            var link = document.createElement("a");
+            link.href = "/api/worlds/" + encodeURIComponent(data.worldName) + "/datapacks/" + encodeURIComponent(p.name) + "/download";
+            link.download = "";
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+          });
+          actions.appendChild(dlBtn);
+
+          var delBtn = document.createElement("button");
+          delBtn.type = "button";
+          delBtn.className = "dp-icon-btn danger";
+          delBtn.title = "Delete " + p.name;
+          delBtn.setAttribute("aria-label", delBtn.title);
+          delBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3m-10 0 1 15h12l1-15M10 10v7m4-7v7"/></svg>';
+          delBtn.addEventListener("click", async function () {
+            var warnText = p.hasWorldgen
+              ? 'This datapack contains worldgen or dimension data. Removing it can break world loading—download a backup of "' + data.worldName + '" first if you might need it.'
+              : 'Remove "' + p.name + '" from "' + data.worldName + '"?' + (data.active && data.rconAvailable ? " The running server will reload datapacks automatically." : "");
+            if (!(await askConfirm('Delete "' + p.name + '"?', warnText, "Delete datapack", "danger"))) return;
+            setDpBusy(true);
+            try {
+              var res = await fetch(
+                "/api/worlds/" + encodeURIComponent(data.worldName) + "/datapacks/" + encodeURIComponent(p.name),
+                { method: "DELETE", headers: { Accept: "application/json" } }
+              );
+              var body = await res.json();
+              if (!res.ok) {
+                handleLockedResponse(res.status);
+                throw new Error((body && body.error) || "HTTP " + res.status);
+              }
+              showDpLogErrors(body.reloadErrors);
+              setInlineNotice(dpNotice, p.hasWorldgen || (body.reloadErrors && body.reloadErrors.length) ? "warn" : "ok", body.message);
+              await refreshDatapacks(data.worldName, true);
+              loadWorlds();
+            } catch (err) {
+              setInlineNotice(dpNotice, "err", err && err.message ? err.message : "Could not delete datapack.");
+            } finally {
+              setDpBusy(false);
+            }
+          });
+          actions.appendChild(delBtn);
+          row.appendChild(actions);
+
+          if (otherWorlds.length > 0) {
+            copyForm = document.createElement("form");
+            copyForm.className = "dp-copy-form";
+            copyForm.hidden = true;
+            var select = document.createElement("select");
+            select.setAttribute("aria-label", "Target world for copying " + p.name);
+            otherWorlds.forEach(function (ow) {
+              var opt = document.createElement("option");
+              opt.value = ow.name;
+              opt.textContent = ow.name + (ow.mcVersion ? " (" + ow.mcVersion + ")" : "");
+              select.appendChild(opt);
+            });
+            var submitCopy = document.createElement("button");
+            submitCopy.type = "submit";
+            submitCopy.className = "primary";
+            submitCopy.textContent = "Copy";
+            copyForm.append(select, submitCopy);
+            copyForm.addEventListener("submit", async function (ev) {
+              ev.preventDefault();
+              var targetWorld = select.value;
+              if (!targetWorld) return;
+              async function sendCopy(overwrite) {
+                setDpBusy(true);
+                try {
+                  var res = await fetch(
+                    "/api/worlds/" + encodeURIComponent(data.worldName) + "/datapacks/" + encodeURIComponent(p.name) + "/copy",
+                    {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json", Accept: "application/json" },
+                      body: JSON.stringify({ targetWorld: targetWorld, overwrite: Boolean(overwrite) })
+                    }
+                  );
+                  var body = await res.json();
+                  if (res.status === 409 && body && body.exists && !overwrite) {
+                    setDpBusy(false);
+                    if (await askConfirm('Replace "' + p.name + '" in "' + targetWorld + '"?', "A datapack with this name is already installed in that world.", "Replace", "warn")) {
+                      return sendCopy(true);
+                    }
+                    return;
+                  }
+                  if (!res.ok) {
+                    handleLockedResponse(res.status);
+                    throw new Error((body && body.error) || "HTTP " + res.status);
+                  }
+                  copyForm.hidden = true;
+                  showDpLogErrors(body.reloadErrors);
+                  setInlineNotice(dpNotice, body.reloadErrors && body.reloadErrors.length ? "warn" : "ok", body.message);
+                  loadWorlds();
+                } catch (err) {
+                  setInlineNotice(dpNotice, "err", err && err.message ? err.message : "Could not copy datapack.");
+                } finally {
+                  setDpBusy(false);
+                }
+              }
+              await sendCopy(false);
+            });
+            row.appendChild(copyForm);
+          }
+
+          dpListEl.appendChild(row);
+        });
+      }
+
+      async function refreshDatapacks(worldName, keepNotice) {
+        if (!keepNotice) {
+          setInlineNotice(dpNotice, "", "");
+          showDpLogErrors([]);
+        }
+        try {
+          var res = await fetch("/api/worlds/" + encodeURIComponent(worldName) + "/datapacks", {
+            headers: { Accept: "application/json" }
+          });
+          var body = await res.json();
+          if (!res.ok) {
+            handleLockedResponse(res.status);
+            throw new Error((body && body.error) || "HTTP " + res.status);
+          }
+          if (dpState.worldName === worldName) renderDatapacksList(body);
+          return body;
+        } catch (err) {
+          if (dpState.worldName === worldName) {
+            dpListEl.textContent = "";
+            setInlineNotice(dpNotice, "err", "Could not load datapacks: " + (err && err.message ? err.message : "network error"));
+          }
+          return null;
+        }
+      }
+
+      async function openDatapacksDialog(w) {
+        dpState.worldName = w.name;
+        dpWorldTag.textContent = w.name + (w.mcVersion ? " · " + w.mcVersion : "");
+        dpActiveTag.hidden = !w.active;
+        dpReloadBtn.hidden = true;
+        dpModeHint.hidden = true;
+        dpProgressWrap.classList.remove("visible");
+        setInlineNotice(dpNotice, "", "");
+        showDpLogErrors([]);
+        dpListEl.innerHTML = '<div class="hint">Loading datapacks…</div>';
+        dpDialog.showModal();
+        await refreshDatapacks(w.name, false);
+      }
+
+      async function checkDatapackFile(file) {
+        if (file.size > dpState.maxUploadBytes) {
+          return '"' + file.name + '" is ' + formatBytes(file.size) + ". The maximum is " + formatBytes(dpState.maxUploadBytes) + ".";
+        }
+        try {
+          var head = new Uint8Array(await file.slice(0, 2).arrayBuffer());
+          if (head[0] === 0x50 && head[1] === 0x4b) return "";
+        } catch (_err) {
+          return "Could not read " + file.name + ". Choose it again.";
+        }
+        return '"' + file.name + '" is not a .zip file. Datapacks must be uploaded as .zip archives.';
+      }
+
+      function uploadSingleDatapack(worldName, file, overwrite) {
+        return new Promise(function (resolve) {
+          dpProgressWrap.classList.add("visible");
+          dpProgressFill.style.width = "0%";
+          dpProgressLabel.textContent = "Uploading " + file.name + " (" + formatBytes(file.size) + ")…";
+          var xhr = new XMLHttpRequest();
+          var qs = "?filename=" + encodeURIComponent(file.name) + (overwrite ? "&overwrite=true" : "");
+          xhr.open("POST", "/api/worlds/" + encodeURIComponent(worldName) + "/datapacks" + qs, true);
+          xhr.setRequestHeader("Content-Type", "application/zip");
+          xhr.upload.onprogress = function (ev) {
+            if (ev.lengthComputable && ev.total > 0) {
+              var pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+              dpProgressFill.style.width = pct + "%";
+              dpProgressLabel.textContent = pct >= 100 ? "Validating and installing…" : "Uploading… " + pct + "%";
+            }
+          };
+          xhr.onload = function () {
+            dpProgressWrap.classList.remove("visible");
+            var body = null;
+            try { body = JSON.parse(xhr.responseText || "{}"); } catch (_e) { body = null; }
+            resolve({ status: xhr.status, body: body || {} });
+          };
+          xhr.onerror = function () {
+            dpProgressWrap.classList.remove("visible");
+            resolve({ status: 0, body: { error: "Network error while uploading datapack." } });
+          };
+          xhr.send(file);
+        });
+      }
+
+      async function handleDatapackFiles(fileList) {
+        if (!dpState.worldName || dpState.uploading || dpState.busy) return;
+        var files = Array.from(fileList || []);
+        if (!files.length) return;
+        dpState.uploading = true;
+        setDpBusy(true);
+        var lastMessage = "";
+        var lastKind = "ok";
+        var anyInstalled = false;
+        var collectedErrors = [];
+        try {
+          for (var i = 0; i < files.length; i++) {
+            var f = files[i];
+            var problem = await checkDatapackFile(f);
+            if (problem) {
+              setInlineNotice(dpNotice, "err", problem);
+              lastMessage = "";
+              break;
+            }
+            var result = await uploadSingleDatapack(dpState.worldName, f, false);
+            if (result.status === 409 && result.body && result.body.exists) {
+              dpState.uploading = false;
+              setDpBusy(false);
+              var replaceOk = await askConfirm(
+                'Replace "' + result.body.name + '"?',
+                'A datapack named "' + result.body.name + '" is already installed in "' + dpState.worldName + '". Replace it with the new upload?',
+                "Replace datapack",
+                "warn"
+              );
+              if (!replaceOk) continue;
+              dpState.uploading = true;
+              setDpBusy(true);
+              result = await uploadSingleDatapack(dpState.worldName, f, true);
+            }
+            if (result.status >= 200 && result.status < 300 && result.body && result.body.ok) {
+              anyInstalled = true;
+              lastMessage = result.body.message || 'Installed "' + (result.body.datapack && result.body.datapack.name) + '".';
+              var dp = result.body.datapack || {};
+              if (Array.isArray(result.body.reloadErrors) && result.body.reloadErrors.length) {
+                collectedErrors = collectedErrors.concat(result.body.reloadErrors);
+              }
+              if (dp.requiresRestart || (Array.isArray(dp.warnings) && dp.warnings.length) || collectedErrors.length) {
+                lastKind = "warn";
+              }
+            } else {
+              handleLockedResponse(result.status);
+              setInlineNotice(dpNotice, "err", (result.body && result.body.error) || "Upload failed (HTTP " + result.status + ").");
+              lastMessage = "";
+              break;
+            }
+          }
+          if (anyInstalled) {
+            showDpLogErrors(collectedErrors);
+            if (lastMessage) setInlineNotice(dpNotice, lastKind, lastMessage);
+            await refreshDatapacks(dpState.worldName, true);
+            loadWorlds();
+          }
+        } finally {
+          dpState.uploading = false;
+          dpFileInput.value = "";
+          setDpBusy(false);
+        }
+      }
+
+      if (dpCloseBtn && dpDialog) {
+        dpCloseBtn.addEventListener("click", function () { dpDialog.close(); });
+        dpDialog.addEventListener("cancel", function (e) {
+          if (dpState.uploading || dpState.busy) e.preventDefault();
+        });
+      }
+      if (dpDropBtn && dpFileInput) {
+        dpDropBtn.addEventListener("click", function () { dpFileInput.click(); });
+        dpFileInput.addEventListener("change", function () { handleDatapackFiles(dpFileInput.files); });
+        ["dragenter", "dragover"].forEach(function (evName) {
+          dpDropBtn.addEventListener(evName, function (e) {
+            e.preventDefault();
+            dpDropBtn.classList.add("dragover");
+          });
+        });
+        ["dragleave", "drop"].forEach(function (evName) {
+          dpDropBtn.addEventListener(evName, function (e) {
+            e.preventDefault();
+            dpDropBtn.classList.remove("dragover");
+          });
+        });
+        dpDropBtn.addEventListener("drop", function (e) {
+          var files = e.dataTransfer && e.dataTransfer.files;
+          if (files && files.length) handleDatapackFiles(files);
+        });
+      }
+      if (dpReloadBtn) {
+        dpReloadBtn.addEventListener("click", async function () {
+          if (!dpState.worldName || dpState.busy || dpState.uploading) return;
+          setDpBusy(true);
+          setInlineNotice(dpNotice, "ok", "Reloading datapacks…");
+          try {
+            var res = await fetch("/api/worlds/" + encodeURIComponent(dpState.worldName) + "/datapacks/reload", {
+              method: "POST",
+              headers: { Accept: "application/json" }
+            });
+            var body = await res.json();
+            if (!res.ok) {
+              handleLockedResponse(res.status);
+              throw new Error((body && body.error) || "HTTP " + res.status);
+            }
+            showDpLogErrors(body.reloadErrors);
+            setInlineNotice(dpNotice, body.reloadErrors && body.reloadErrors.length ? "warn" : "ok", body.message);
+            if (dpState.data && Array.isArray(body.datapacks)) {
+              renderDatapacksList(Object.assign({}, dpState.data, { datapacks: body.datapacks, rconAvailable: body.rconAvailable }));
+            }
+          } catch (err) {
+            setInlineNotice(dpNotice, "err", err && err.message ? err.message : "Could not reload datapacks.");
+          } finally {
+            setDpBusy(false);
+          }
+        });
+      }
       async function downloadWorld(w) {
         preparingDownload = true;
         worldsListEl.querySelectorAll(".world-download").forEach(function (b) { b.disabled = true; });
@@ -3815,6 +4526,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           if (w.sizeBytes) parts.push(formatBytes(w.sizeBytes));
           if (w.hasNether) parts.push("Nether");
           if (w.hasEnd) parts.push("End");
+          if (w.datapackCount > 0) parts.push(w.datapackCount + (w.datapackCount === 1 ? " datapack" : " datapacks"));
           sub.textContent = parts.join(" • ");
           if (w.updatedAt) {
             var updated = new Date(w.updatedAt);
@@ -3887,6 +4599,23 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           }
 
           if (!waiting) {
+            var dpBtn = document.createElement("button");
+            dpBtn.type = "button";
+            dpBtn.className = "world-datapacks admin-only";
+            dpBtn.title = "Manage datapacks for " + w.name;
+            dpBtn.setAttribute("aria-label", dpBtn.title);
+            dpBtn.dataset.world = w.name;
+            dpBtn.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z"/><path d="M12 12 4 7.5M12 12l8-4.5M12 12v9"/></svg>';
+            if (w.datapackCount > 0) {
+              var dpCount = document.createElement("span");
+              dpCount.className = "dp-count";
+              dpCount.textContent = String(w.datapackCount);
+              dpBtn.appendChild(dpCount);
+            }
+            dpBtn.disabled = Boolean(busy);
+            dpBtn.addEventListener("click", function () { openDatapacksDialog(w); });
+            rowActions.appendChild(dpBtn);
+
             var dlBtn = document.createElement("button");
             dlBtn.type = "button";
             dlBtn.className = "world-download admin-only";
@@ -4423,7 +5152,10 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           .then(function (s) {
             if (lastOnline === null || revision !== selectionRevision) return;
             if (pendingSwitch && (s.error || Date.now() >= fastUntil)) {
-              setInlineNotice(worldNotice, "warn", "Startup has not finished. Check the startup progress at the top for details.");
+              if (pendingSwitch.motd === undefined) {
+                setInlineNotice(worldNotice, "warn", "Startup has not finished. Check the startup progress at the top for details.");
+                if (worldNotice) worldNotice.dataset.startupWarn = "1";
+              }
               pendingSwitch = null;
               syncMotdEditBtn();
               loadWorlds();
@@ -4889,6 +5621,9 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
                 }
               }
               syncMotdEditBtn();
+              if (!pendingSwitch && worldNotice && worldNotice.dataset.startupWarn) {
+                setInlineNotice(worldNotice, "", "");
+              }
               if (wasOffline || switchFinished || changed) loadWorlds();
               if (startupCard && startupCard.hidden === false && !pendingSwitch && Date.now() >= fastUntil) {
                 renderStartup(null, true);
@@ -4902,7 +5637,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               if (playersStat) playersStat.textContent = String(mc.playersOnline) + " / " + String(mc.playersMax);
               if (versionStat && mc.version) versionStat.textContent = mc.version;
               if (latencyStat) latencyStat.textContent = typeof mc.latencyMs === "number" ? mc.latencyMs + " ms" : "—";
-              if (mc.favicon) iconEl.src = mc.favicon;
+              iconEl.src = mc.favicon && !data.defaultServerIcon ? mc.favicon : "/favicon.svg";
               renderPlayers(mc.playerSample, mc.playersOnline, mc.playersMax, lastPresence);
             } else if (vState && vState.noWorld) {
               setDown(true);
@@ -4925,6 +5660,8 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               if (wasRunningBefore || changed) {
                 if (changed && !vState.runningLevel) setInlineNotice(worldNotice, "", "");
                 loadWorlds();
+              } else if (worldNotice && worldNotice.dataset.startupWarn) {
+                setInlineNotice(worldNotice, "", "");
               }
             } else {
               lastOnline = false;
@@ -4994,6 +5731,10 @@ function createApp(options = {}) {
   const maxUploadBytes = Number(options.maxUploadBytes ?? process.env.MAX_UPLOAD_BYTES ?? DEFAULT_MAX_UPLOAD_BYTES);
   const maxExtractedBytes = Number(options.maxExtractedBytes ?? DEFAULT_MAX_EXTRACTED_BYTES);
   const maxEntries = Number(options.maxEntries ?? DEFAULT_MAX_ENTRIES);
+  const maxDatapackUploadBytes = Number(options.maxDatapackUploadBytes ?? DEFAULT_MAX_DATAPACK_UPLOAD_BYTES);
+  const maxDatapackExtractedBytes = Number(options.maxDatapackExtractedBytes ?? DEFAULT_MAX_DATAPACK_EXTRACTED_BYTES);
+  const maxDatapackEntries = Number(options.maxDatapackEntries ?? DEFAULT_MAX_DATAPACK_ENTRIES);
+  const datapackLogSettleMs = Number(options.datapackLogSettleMs ?? 350);
 
   const eulaAccepted = isTruthyFlag(options.eula ?? process.env.MC_EULA ?? "");
   const opsList = parseCsvList(options.ops ?? process.env.MC_OPS ?? "");
@@ -5156,6 +5897,65 @@ function createApp(options = {}) {
   let snapshotInProgress = false;
   const rcon = (command, timeoutMs) =>
     sendRcon({ host: rconHost, port: rconPort, password: rconPassword, command, ...(timeoutMs ? { timeoutMs } : {}) });
+
+  async function getLiveDatapackState(worldName, versionState) {
+    if (
+      !versionState ||
+      worldName !== versionState.runningLevel ||
+      versionState.noWorld ||
+      !config.eulaAccepted ||
+      !rconPassword
+    ) {
+      return null;
+    }
+    try {
+      const enabledRes = await rcon("datapack list enabled", 5000);
+      const availableRes = await rcon("datapack list available", 5000);
+      return {
+        enabled: parseRconDatapackList(enabledRes),
+        available: parseRconDatapackList(availableRes),
+      };
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  async function runRconWithLogCapture(command) {
+    const beforeStat = await fs.promises.stat(latestLogFile).catch(() => null);
+    const beforeSize = beforeStat && beforeStat.isFile() ? beforeStat.size : 0;
+    const beforeIno = beforeStat && beforeStat.isFile() ? beforeStat.ino : null;
+
+    const response = await rcon(command, 15000);
+
+    if (datapackLogSettleMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, datapackLogSettleMs));
+    }
+
+    let reloadErrors = [];
+    try {
+      const afterStat = await fs.promises.stat(latestLogFile);
+      if (afterStat.isFile()) {
+        const startOffset =
+          beforeIno !== null && afterStat.ino === beforeIno && afterStat.size >= beforeSize
+            ? beforeSize
+            : Math.max(0, afterStat.size - 16384);
+        const bytesToRead = Math.min(65536, Math.max(0, afterStat.size - startOffset));
+        if (bytesToRead > 0) {
+          const handle = await fs.promises.open(latestLogFile, "r");
+          try {
+            const buf = Buffer.alloc(bytesToRead);
+            const { bytesRead } = await handle.read(buf, 0, bytesToRead, startOffset);
+            reloadErrors = parseDatapackLogErrors(buf.subarray(0, bytesRead).toString("utf8"));
+          } finally {
+            await handle.close();
+          }
+        }
+      }
+    } catch (_ignore) {
+      // Ignore if latest.log isn't present yet
+    }
+    return { response, reloadErrors };
+  }
 
   async function resumeSaving() {
     for (let attempt = 0; attempt < 5; attempt += 1) {
@@ -6256,6 +7056,9 @@ function createApp(options = {}) {
           await fs.promises.rm(selectedMotdFile, { force: true });
           motdResetPending = true;
         }
+        if (wantRestart) {
+          await fs.promises.rm(prevStartupLogFile, { force: true }).catch(() => {});
+        }
       } catch (err) {
         sendJson(500, { error: `Could not save message of the day: ${err instanceof Error ? err.message : "unknown error"}` });
         return;
@@ -6833,6 +7636,383 @@ function createApp(options = {}) {
       return;
     }
 
+    const dpReloadMatch = pathname.match(/^\/api\/worlds\/([^/]+)\/datapacks\/reload$/);
+    if (dpReloadMatch) {
+      if (method !== "POST") {
+        req.resume();
+        sendJson(405, { error: "Method Not Allowed" });
+        return;
+      }
+      if (!isSameOriginWrite(req)) {
+        req.resume();
+        sendJson(403, { error: "Cross-origin requests are not allowed." });
+        return;
+      }
+      if (!requireUnlocked()) return;
+      req.resume();
+      try {
+        const worldName = validateWorldName(decodeURIComponent(dpReloadMatch[1]));
+        const versionState = await getVersionState();
+        const isActive = worldName === versionState.runningLevel && !versionState.noWorld;
+        if (!isActive) {
+          sendJson(409, { error: `World "${worldName}" is not currently running.` });
+          return;
+        }
+        if (!config.eulaAccepted || !rconPassword) {
+          sendJson(409, { error: "Live reload is unavailable while the server is offline." });
+          return;
+        }
+        const { reloadErrors } = await runRconWithLogCapture("reload");
+        const liveState = await getLiveDatapackState(worldName, versionState);
+        const listed = await listWorldDatapacks({
+          dataDir,
+          worldName,
+          targetVersion: getEffectiveServerVersion(versionState),
+          liveState,
+        });
+        sendJson(200, {
+          ok: true,
+          reloaded: true,
+          reloadErrors,
+          datapacks: listed.datapacks,
+          rconAvailable: Boolean(liveState),
+          message: reloadErrors.length
+            ? "Reloaded datapacks with warnings/errors. Check details below."
+            : "Reloaded datapacks on the running server.",
+        });
+      } catch (err) {
+        const known = err instanceof WorldImportError;
+        sendJson(known ? err.statusCode : err instanceof URIError ? 400 : 502, {
+          error: known ? err.message : `Could not reload datapacks: ${err instanceof Error ? err.message : "RCON error"}`,
+        });
+      }
+      return;
+    }
+
+    const dpActionMatch = pathname.match(/^\/api\/worlds\/([^/]+)\/datapacks\/([^/]+)\/(toggle|copy|download)$/);
+    if (dpActionMatch) {
+      const action = dpActionMatch[3];
+      if (action === "download") {
+        if (method !== "GET" && method !== "HEAD") {
+          req.resume();
+          sendJson(405, { error: "Method Not Allowed" });
+          return;
+        }
+        if (!requireUnlocked()) return;
+        try {
+          const rawWorld = decodeURIComponent(dpActionMatch[1]);
+          const rawPack = decodeURIComponent(dpActionMatch[2]);
+          const info = await resolveDatapackDownload({ dataDir, worldName: rawWorld, packName: rawPack });
+          res.writeHead(200, {
+            "Content-Type": "application/zip",
+            "Content-Disposition": `attachment; filename="${info.downloadFilename}"`,
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+          });
+          if (method === "HEAD") {
+            res.end();
+            return;
+          }
+          if (info.kind === "zip") {
+            await pipeline(fs.createReadStream(info.fullPath), res);
+          } else {
+            await pipeline(Readable.from(zipDirectory(info.fullPath, ""), { objectMode: false }), res);
+          }
+        } catch (err) {
+          if (res.headersSent) {
+            res.destroy();
+            return;
+          }
+          const known = err instanceof WorldImportError;
+          sendJson(known ? err.statusCode : err instanceof URIError ? 400 : 500, {
+            error: known ? err.message : "Could not download datapack.",
+          });
+        }
+        return;
+      }
+
+      if (method !== "POST") {
+        req.resume();
+        sendJson(405, { error: "Method Not Allowed" });
+        return;
+      }
+      if (!isSameOriginWrite(req)) {
+        req.resume();
+        sendJson(403, { error: "Cross-origin requests are not allowed." });
+        return;
+      }
+      if (!requireUnlocked()) return;
+
+      let parsed;
+      try {
+        parsed = JSON.parse((await readSmallBody(req, MAX_SESSION_BODY_BYTES)) || "{}");
+      } catch (_err) {
+        sendJson(400, { error: "Invalid request." });
+        return;
+      }
+
+      if (action === "toggle") {
+        try {
+          const worldName = validateWorldName(decodeURIComponent(dpActionMatch[1]));
+          const packName = validateExistingDatapackName(decodeURIComponent(dpActionMatch[2]));
+          if (typeof parsed.enabled !== "boolean") {
+            throw new WorldImportError(400, 'Specify "enabled" as true or false.');
+          }
+          if (!isSafeForRconPackName(packName)) {
+            throw new WorldImportError(400, `Datapack "${packName}" contains characters that cannot be toggled over RCON.`);
+          }
+          const versionState = await getVersionState();
+          const isActive = worldName === versionState.runningLevel && !versionState.noWorld;
+          if (!isActive) {
+            throw new WorldImportError(409, `Switch to "${worldName}" to enable or disable its datapacks.`);
+          }
+          if (!config.eulaAccepted || !rconPassword) {
+            throw new WorldImportError(409, "Cannot toggle datapacks while the server is offline.");
+          }
+          const targetPath = path.join(dataDir, worldName, "datapacks", packName);
+          const stat = await fs.promises.lstat(targetPath).catch(() => null);
+          if (!stat) {
+            throw new WorldImportError(404, `Datapack "${packName}" was not found in "${worldName}".`);
+          }
+          const cmd = `datapack ${parsed.enabled ? "enable" : "disable"} "file/${packName}"`;
+          const { response, reloadErrors } = await runRconWithLogCapture(cmd);
+          const liveState = await getLiveDatapackState(worldName, versionState);
+          const nowEnabled = liveState ? liveState.enabled.has(packName) : parsed.enabled;
+          sendJson(200, {
+            ok: true,
+            name: packName,
+            enabled: nowEnabled,
+            response: String(response || "").trim(),
+            reloadErrors,
+            message: `${nowEnabled ? "Enabled" : "Disabled"} "${packName}".`,
+          });
+        } catch (err) {
+          const known = err instanceof WorldImportError;
+          sendJson(known ? err.statusCode : err instanceof URIError ? 400 : 502, {
+            error: known ? err.message : `Could not toggle datapack: ${err instanceof Error ? err.message : "RCON error"}`,
+          });
+        }
+        return;
+      }
+
+      if (action === "copy") {
+        try {
+          const sourceWorld = decodeURIComponent(dpActionMatch[1]);
+          const packName = decodeURIComponent(dpActionMatch[2]);
+          const targetWorld = String(parsed.targetWorld || "");
+          const overwrite = Boolean(parsed.overwrite);
+          const copied = await copyWorldDatapack({ dataDir, sourceWorld, packName, targetWorld, overwrite });
+          const versionState = await getVersionState();
+          const targetIsActive = copied.targetWorld === versionState.runningLevel && !versionState.noWorld;
+          let reloaded = false;
+          let reloadErrors = [];
+          if (targetIsActive && !copied.requiresRestart && config.eulaAccepted && rconPassword) {
+            try {
+              const resObj = await runRconWithLogCapture("reload");
+              reloaded = true;
+              reloadErrors = resObj.reloadErrors;
+            } catch (_ignore) {
+              reloaded = false;
+            }
+          }
+          const verb = copied.replaced ? "Replaced" : "Copied";
+          let message = `${verb} "${copied.name}" in "${copied.targetWorld}".`;
+          if (targetIsActive && copied.requiresRestart) {
+            message += " Restart the server to apply worldgen/dimension changes.";
+          } else if (reloaded) {
+            message += " Reloaded the running server.";
+          }
+          sendJson(200, { ok: true, ...copied, reloaded, reloadErrors, message });
+        } catch (err) {
+          const known = err instanceof WorldImportError;
+          const payload = { error: known ? err.message : "Could not copy datapack." };
+          if (known && err.code === "DATAPACK_EXISTS") {
+            payload.exists = true;
+            payload.name = err.datapackName;
+          }
+          sendJson(known ? err.statusCode : err instanceof URIError ? 400 : 500, payload);
+        }
+        return;
+      }
+    }
+
+    const dpItemMatch = pathname.match(/^\/api\/worlds\/([^/]+)\/datapacks\/([^/]+)$/);
+    if (dpItemMatch) {
+      if (method !== "DELETE") {
+        req.resume();
+        sendJson(405, { error: "Method Not Allowed" });
+        return;
+      }
+      if (!isSameOriginWrite(req)) {
+        req.resume();
+        sendJson(403, { error: "Cross-origin requests are not allowed." });
+        return;
+      }
+      if (!requireUnlocked()) return;
+      req.resume();
+      try {
+        const worldName = decodeURIComponent(dpItemMatch[1]);
+        const packName = decodeURIComponent(dpItemMatch[2]);
+        const removed = await deleteWorldDatapack({ dataDir, worldName, packName });
+        const versionState = await getVersionState();
+        const isActive = removed.worldName === versionState.runningLevel && !versionState.noWorld;
+        let reloaded = false;
+        let reloadErrors = [];
+        if (isActive && !removed.requiresRestart && config.eulaAccepted && rconPassword) {
+          try {
+            const resObj = await runRconWithLogCapture("reload");
+            reloaded = true;
+            reloadErrors = resObj.reloadErrors;
+          } catch (_ignore) {
+            reloaded = false;
+          }
+        }
+        let message = `Deleted "${removed.deleted}" from "${removed.worldName}".`;
+        if (isActive && removed.requiresRestart) {
+          message += " Restart the server for worldgen/dimension removal to take effect.";
+        } else if (reloaded) {
+          message += " Reloaded datapacks.";
+        }
+        sendJson(200, { ok: true, ...removed, reloaded, reloadErrors, message });
+      } catch (err) {
+        const known = err instanceof WorldImportError;
+        sendJson(known ? err.statusCode : err instanceof URIError ? 400 : 500, {
+          error: known ? err.message : "Could not delete datapack.",
+        });
+      }
+      return;
+    }
+
+    const dpListMatch = pathname.match(/^\/api\/worlds\/([^/]+)\/datapacks$/);
+    if (dpListMatch) {
+      if (method === "GET" || method === "HEAD") {
+        if (!requireUnlocked()) return;
+        try {
+          const worldName = validateWorldName(decodeURIComponent(dpListMatch[1]));
+          const versionState = await getVersionState();
+          const isActive = worldName === versionState.runningLevel && !versionState.noWorld;
+          const liveState = await getLiveDatapackState(worldName, versionState);
+          const listed = await listWorldDatapacks({
+            dataDir,
+            worldName,
+            targetVersion: getEffectiveServerVersion(versionState),
+            liveState,
+          });
+          sendJson(200, {
+            ok: true,
+            worldName: listed.worldName,
+            mcVersion: listed.mcVersion,
+            active: isActive,
+            rconAvailable: Boolean(liveState),
+            canRestart: versionState.canRestart,
+            maxUploadBytes: maxDatapackUploadBytes,
+            datapacks: listed.datapacks,
+          });
+        } catch (err) {
+          const known = err instanceof WorldImportError;
+          sendJson(known ? err.statusCode : err instanceof URIError ? 400 : 500, {
+            error: known ? err.message : "Could not list datapacks.",
+          });
+        }
+        return;
+      }
+
+      if (method !== "POST") {
+        req.resume();
+        sendJson(405, { error: "Method Not Allowed" });
+        return;
+      }
+      if (!isSameOriginWrite(req)) {
+        req.resume();
+        sendJson(403, { error: "Cross-origin datapack uploads are not allowed." });
+        return;
+      }
+      if (!requireUnlocked()) return;
+
+      let safeWorld;
+      let safeFilename;
+      const overwrite = url.searchParams.get("overwrite") === "true";
+      try {
+        safeWorld = validateWorldName(decodeURIComponent(dpListMatch[1]));
+        safeFilename = sanitizeDatapackFilename(url.searchParams.get("filename") || "datapack.zip");
+      } catch (err) {
+        req.resume();
+        const known = err instanceof WorldImportError;
+        sendJson(known ? err.statusCode : err instanceof URIError ? 400 : 400, {
+          error: known ? err.message : "Invalid datapack upload request.",
+        });
+        return;
+      }
+
+      let tempZipPath = null;
+      try {
+        const { zipPath } = await streamRequestToTempZip(req, dataDir, maxDatapackUploadBytes);
+        tempZipPath = zipPath;
+        const versionState = await getVersionState();
+        const installed = await installDatapackFromZip({
+          zipPath,
+          dataDir,
+          worldName: safeWorld,
+          filename: safeFilename,
+          overwrite,
+          targetVersion: getEffectiveServerVersion(versionState),
+          maxExtractedBytes: maxDatapackExtractedBytes,
+          maxEntries: maxDatapackEntries,
+        });
+        const isActive = installed.worldName === versionState.runningLevel && !versionState.noWorld;
+        let reloaded = false;
+        let reloadErrors = [];
+        if (isActive && !installed.requiresRestart && config.eulaAccepted && rconPassword) {
+          try {
+            const resObj = await runRconWithLogCapture("reload");
+            reloaded = true;
+            reloadErrors = resObj.reloadErrors;
+          } catch (_ignore) {
+            reloaded = false;
+          }
+        }
+        const verb = installed.replaced ? "Updated" : "Installed";
+        const parts = [`${verb} "${installed.name}"`];
+        if (installed.unwrapped) parts.push("(auto-unwrapped nested folder)");
+        let message = `${parts.join(" ")}.`;
+        if (isActive && installed.requiresRestart) {
+          message += " Restart the server for worldgen/dimension changes to take effect.";
+        } else if (reloaded) {
+          message += reloadErrors.length
+            ? " Reloaded with warnings/errors — see details below."
+            : " Reloaded on the running server.";
+        } else if (!isActive) {
+          message += " It will load automatically next time this world starts.";
+        }
+        sendJson(installed.replaced ? 200 : 201, {
+          ok: true,
+          datapack: installed,
+          reloaded,
+          reloadErrors,
+          message,
+        });
+      } catch (err) {
+        const known = err instanceof WorldImportError;
+        const payload = {
+          error: known
+            ? err.message
+            : err instanceof Error
+              ? `Failed to install datapack: ${err.message}`
+              : "Failed to install datapack.",
+        };
+        if (known && err.code === "DATAPACK_EXISTS") {
+          payload.exists = true;
+          payload.name = err.datapackName;
+        }
+        sendJson(known ? err.statusCode : 500, payload);
+      } finally {
+        if (tempZipPath) {
+          await fs.promises.rm(tempZipPath, { force: true }).catch(() => {});
+        }
+      }
+      return;
+    }
+
     if (pathname.startsWith("/api/worlds/") && pathname !== "/api/worlds/") {
       if (method !== "DELETE") {
         sendCompressed(req, res, 405, "application/json; charset=utf-8", JSON.stringify({ error: "Method Not Allowed" }));
@@ -6950,12 +8130,16 @@ function createApp(options = {}) {
 
     if (pathname === "/api/status") {
       const unlocked = sessionAuth.isUnlocked(req);
-      const [minecraft, version, playitPaused, lanAddress, liveSettings] = await Promise.all([
+      const [minecraft, version, playitPaused, lanAddress, liveSettings, defaultServerIcon] = await Promise.all([
         getMinecraftStatus(),
         getVersionState(),
         isPlayitPaused(),
         readLanAddress(),
         readLiveServerSettings(),
+        fs.promises
+          .readFile(path.join(dataDir, "server-icon.png"))
+          .then((buf) => buf.equals(DEFAULT_SERVER_ICON_PNG))
+          .catch(() => false),
       ]);
       const effectiveConfig = buildEffectiveConfig(liveSettings, minecraft);
       if (
@@ -6979,6 +8163,7 @@ function createApp(options = {}) {
         config: effectiveConfig,
         version,
         playitPaused,
+        defaultServerIcon,
         minecraft,
         presence: config.eulaAccepted ? getPresence() : { online: [], lastSeen: null },
       };
