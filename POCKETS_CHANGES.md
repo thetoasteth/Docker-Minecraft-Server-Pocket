@@ -85,4 +85,7 @@
 - Release v1.4.0
 - Hide dashboard proxy addresses from Minecraft invites and show playit.gg setup in the Public tab
 - Match the message of the day editor to the dashboard title and subtitle
+- Show default values for all runtime variables in Pockets configuration and setup checklist
 - Allow cancelling world imports during upload, extraction and verification
+- Pin upstream Minecraft server image to 2026.12.1
+- Release v1.5.0

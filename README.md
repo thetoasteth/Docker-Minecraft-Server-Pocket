@@ -76,7 +76,7 @@ Open **Worlds & versions** from the world link at the top of the dashboard, choo
 
 ## What's included
 
-- **`mc` (`itzg/minecraft-server:latest`):** Minecraft Java Edition server with `mem_limit: 4g`, `stop_grace_period: 30s`, `mc-health` healthcheck, and the narrow Linux capabilities (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`, `SETUID`) required under Pockets' `--cap-drop=ALL` hardening.
+- **`mc` (`itzg/minecraft-server:2026.12.1`):** Minecraft Java Edition server with `mem_limit: 4g`, `stop_grace_period: 30s`, `mc-health` healthcheck, and the narrow Linux capabilities (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `SETGID`, `SETUID`) required under Pockets' `--cap-drop=ALL` hardening.
 - **`web` (`pocket/web/`):** Lightweight, dependency-free Node.js companion service (`mem_limit: 384m`) serving the dashboard, world/version controls, and `/health` check while multiplexing HTTP and Minecraft Java TCP traffic on one port.
 - **`playit` (`pocket/playit/`):** Optional [playit.gg](https://playit.gg) tunnel agent (`mem_limit: 128m`) built on `ghcr.io/playit-cloud/playit-agent:latest`. Stays idle when `PLAYIT_SECRET_KEY` is unset; when configured, forwards `127.0.0.1:25565 -> mc:25565` inside the container with dashboard pause/resume support.
 - **Persistent storage:** Named volume `data` (`/data`) configured as `type: managed` with `backupPolicy: auto` for world saves, `server.properties`, ops/whitelist files, and cached server binaries.
@@ -104,7 +104,7 @@ Open **Worlds & versions** from the world link at the top of the dashboard, choo
 
 ## Upstream project
 
-This Pocket wraps the official [`itzg/docker-minecraft-server`](https://github.com/itzg/docker-minecraft-server) container image (`itzg/minecraft-server:latest`). For advanced server configuration, such as additional server properties, modpack providers, plugins, or Bedrock compatibility, see the [upstream documentation](https://docker-minecraft-server.readthedocs.io/).
+This Pocket wraps the official [`itzg/docker-minecraft-server`](https://github.com/itzg/docker-minecraft-server) container image (`itzg/minecraft-server:2026.12.1`). For advanced server configuration, such as additional server properties, modpack providers, plugins, or Bedrock compatibility, see the [upstream documentation](https://docker-minecraft-server.readthedocs.io/).
 
 ## Local verification
 

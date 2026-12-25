@@ -573,10 +573,10 @@ function renderSetupSection(config) {
     ["OPS", opsState, config.opsCount > 0],
     ["WHITELIST", whitelistState, config.whitelistCount > 0],
     ["PLAYIT_SECRET_KEY", playitState, config.playitConfigured],
-    ["TYPE", "VANILLA, PAPER, FABRIC and others", false],
-    ["VERSION", "Minecraft version, or a list to switch between", false],
+    ["TYPE", "VANILLA, PAPER, FABRIC and others (defaults to VANILLA)", false],
+    ["VERSION", "Minecraft version, or a list to switch between (defaults to LATEST)", false],
     ["MEMORY", "Defaults to 2G", false],
-    ["MOTD", "Message in the multiplayer server list", false],
+    ["MOTD", 'Message in the multiplayer server list (defaults to "A Minecraft Server powered by Pockets")', false],
   ];
 
   return `
