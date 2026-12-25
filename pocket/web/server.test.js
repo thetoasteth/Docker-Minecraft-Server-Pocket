@@ -1962,10 +1962,60 @@ test("the message of the day names the server unless it is a default", () => {
   const enabledHtml = renderDashboardHtml({ eulaAccepted: true, motd: "Oakridge SMP" }, "localhost:1");
   assert.match(enabledHtml, /class="motd-row">[\s\S]*?<p id="motd"[^>]*>[\s\S]*?id="motd-edit-btn"[^>]*admin-only/);
   assert.match(enabledHtml, /id="motd-dialog"/);
-  assert.match(enabledHtml, /return isDefault \? lines\.join\(" "\) : lines\.slice\(1\)\.join\(" "\);/);
   assert.match(enabledHtml, /worldNotice\.dataset\.startupWarn/);
   const setupHtml = renderDashboardHtml({ eulaAccepted: false }, "localhost:1");
   assert.doesNotMatch(setupHtml, /id="motd-edit-btn"/);
+});
+
+test("the header and MOTD editor agree before and after polling and preserve unchanged messages", async () => {
+  const stock = "A Minecraft Server powered by Pockets";
+  const fallback = "Minecraft Java Server";
+  for (const [motd, title, subtitle] of [
+    [stock, fallback, stock],
+    ["A Minecraft Server", fallback, "A Minecraft Server"],
+    ["Castle Club", "Castle Club", ""],
+    ["Castle Club\nWelcome", "Castle Club", "Welcome"],
+    [stock + "\nWelcome", stock, "Welcome"],
+    ["", fallback, ""],
+  ]) {
+    const html = renderDashboardHtml({ eulaAccepted: true, motd }, "localhost:18806");
+    assert.equal(html.match(/<h1 id="server-name">([^<]*)/)[1], title);
+    assert.equal(html.match(/<p id="motd" class="motd">([^<]*)/)[1], subtitle);
+
+    const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+    const sent = [];
+    const context = {
+      document: { getElementById: () => ({ focus() {}, select() {}, showModal() {}, close() {} }) },
+      lastOnline: true, pendingSwitch: null, setInlineNotice() {},
+      fetch: async (url, opts) => {
+        sent.push(JSON.parse(opts.body));
+        return { ok: true, json: async () => ({}) };
+      },
+    };
+    const handlers = script.slice(script.indexOf("function motdFields("), script.indexOf("function setPageTitle("))
+      + script.slice(script.indexOf("function openMotdEditor("), script.indexOf("if (motdEditBtn) motdEditBtn.addEventListener"));
+    require("node:vm").runInNewContext(handlers, context);
+    assert.equal(context.applyServerName(motd), subtitle);
+    assert.equal(context.serverNameEl.textContent, title);
+    context.openMotdEditor();
+    assert.equal(context.motdLine1.value, title);
+    assert.equal(context.motdLine2.value, subtitle);
+    await context.submitMotd(false);
+    assert.deepEqual(sent.pop(), { motd, restart: false });
+
+    if (motd === stock) {
+      context.motdLine1.value = "Forest SMP";
+      await context.submitMotd(true);
+      assert.deepEqual(sent.pop(), { motd: "Forest SMP\n" + stock, restart: true });
+      context.motdLine1.value = "";
+      context.motdLine2.value = "Welcome";
+      await context.submitMotd(false);
+      assert.equal(sent.pop().motd, fallback + "\nWelcome");
+      context.motdLine2.value = "";
+      await context.submitMotd(false);
+      assert.equal(sent.pop().motd, "");
+    }
+  }
 });
 
 test("normalizeMotdInput validates and normalizes single and two-line messages", () => {
@@ -2873,8 +2923,144 @@ async function temporaryDashboard(t, options = {}) {
     await fs.promises.mkdir(path.dirname(dest), { recursive: true });
     await fs.promises.writeFile(dest, content);
   };
-  return { dataDir, request, write };
+  return { dataDir, request, write, origin, headers };
 }
+
+test("the dashboard can dismiss a draft, abort an upload, and cancel extraction with the same import ID", async () => {
+  const html = renderDashboardHtml({ eulaAccepted: true }, "192.168.1.12:8080", { passwordConfigured: true, unlocked: true });
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
+  const start = script.indexOf("function setImportJob(");
+  const events = { addEventListener(event, handler) { this[event] = handler; } };
+  let resets = 0;
+  const requests = [];
+  const context = {
+    window: { isSecureContext: false },
+    crypto: { getRandomValues: require("node:crypto").randomFillSync },
+    importForm: { ...events, reset() { resets++; } },
+    dismissImportBtn: { ...events }, cancelImportBtn: { ...events }, importBtn: {}, quickImportBtn: {},
+    fileInput: { files: [{ name: "castle.zip", size: 1024 }] }, nameInput: { value: "castle" },
+    activeImport: null, worldData: { canImport: true }, worldNotice: {},
+    progressWrap: { classList: { toggle() {} } }, progressLabel: {}, progressFill: { style: {} },
+    setInlineNotice(el, kind, message) { el.textContent = message; },
+    checkWorldFile: async () => "", formatBytes: String, showWorldPanel() {},
+    XMLHttpRequest: class {
+      upload = {};
+      headers = {};
+      open() {}
+      setRequestHeader(key, value) { this.headers[key] = value; }
+      send() {}
+      abort() { this.onabort(); }
+    },
+    fetch: async (url, opts) => { requests.push([url, opts]); return { ok: true }; },
+  };
+  require("node:vm").runInNewContext(script.slice(start, script.indexOf("syncHeroAddress();", start)), context);
+  const startImport = () => context.importForm.submit({ preventDefault() {} });
+  context.dismissImportBtn.click();
+  assert.equal(resets, 1);
+  await startImport();
+  const first = context.activeImport.xhr;
+  await context.cancelImportBtn.click();
+  assert.equal(context.activeImport, null);
+  assert.equal(context.importBtn.disabled, false);
+  assert.equal(requests.length, 0);
+  await startImport();
+  const second = context.activeImport.xhr;
+  first.onerror();
+  second.upload.onload();
+  await context.cancelImportBtn.click();
+  assert.equal(context.cancelImportBtn.disabled, true);
+  assert.equal(requests[0][0], "/api/worlds/import/cancel?name=castle");
+  assert.equal(requests[0][1].headers["X-Import-Id"], second.headers["X-Import-Id"]);
+  assert.notEqual(first.headers["X-Import-Id"], second.headers["X-Import-Id"]);
+  second.status = 409;
+  second.responseText = JSON.stringify({ cancelled: true });
+  second.onload();
+  assert.equal(context.worldNotice.textContent, "Import cancelled.");
+  assert.equal(resets, 3);
+  assert.equal(context.activeImport, null);
+  assert.equal(context.quickImportBtn.disabled, false);
+});
+
+test("aborting a partial world upload removes its temporary ZIP and frees the world name", async t => {
+  const { dataDir, origin, headers } = await temporaryDashboard(t);
+  const url = origin + "/api/worlds/import?name=castle";
+  const staging = path.join(dataDir, ".world-imports");
+  const upload = require("node:http").request(url, {
+    method: "POST", headers: { ...headers, "Content-Type": "application/zip", "Content-Length": 1000000 },
+  });
+  upload.on("error", err => assert.equal(err.code, "ECONNRESET"));
+  t.after(() => upload.destroy());
+  upload.write(Buffer.alloc(1024));
+  async function waitForFiles(count) {
+    for (let i = 0; i < 200; i++) {
+      if (fs.existsSync(staging) && fs.readdirSync(staging).length === count) return;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.fail("Expected " + count + " files in the import staging directory");
+  }
+  await waitForFiles(1);
+  upload.destroy();
+  await waitForFiles(0);
+  assert.equal(fs.existsSync(path.join(dataDir, "castle")), false);
+  const retry = await fetch(url, {
+    method: "POST", headers, body: buildTestZip([{ name: "level.dat", data: buildTestLevelDat() }]),
+  });
+  assert.equal(retry.status, 201);
+});
+
+test("only the matching unlocked import can cancel before publication, and a late cancel never deletes a world", async t => {
+  const { dataDir, origin, headers } = await temporaryDashboard(t);
+  const url = origin + "/api/worlds/import";
+  const id = "a".repeat(32);
+  const auth = { ...headers, "X-Import-Id": id };
+  const zip = buildTestZip([{ name: "level.dat", data: buildTestLevelDat(), deflate: true }]);
+  const upload = () => fetch(url + "?name=castle", { method: "POST", headers: auth, body: zip });
+  const cancel = (requestHeaders = auth) => fetch(url + "/cancel?name=castle", { method: "POST", headers: requestHeaders });
+  assert.equal((await cancel({ "X-Import-Id": id })).status, 401);
+  assert.equal((await cancel({ ...auth, Origin: "https://other.example" })).status, 403);
+
+  // Cancel while verifying the staged world, without depending on the speed of extraction.
+  const stat = fs.promises.stat;
+  const statuses = [];
+  const mock = t.mock.method(fs.promises, "stat", async (file, ...args) => {
+    if (path.basename(file) === "level.dat" && path.basename(path.dirname(file)).startsWith("stage-") && !statuses.length) {
+      statuses.push((await cancel({ ...auth, "X-Import-Id": "b".repeat(32) })).status);
+      statuses.push((await cancel()).status);
+    }
+    return stat(file, ...args);
+  });
+  const result = await upload();
+  mock.mock.restore();
+  assert.deepEqual(statuses, [409, 202]);
+  assert.equal(result.status, 409);
+  assert.equal((await result.json()).cancelled, true);
+  assert.equal(fs.existsSync(path.join(dataDir, "castle")), false);
+  assert.equal((await upload()).status, 201);
+  assert.equal((await cancel()).status, 409);
+  assert.ok(fs.existsSync(path.join(dataDir, "castle", "level.dat")));
+  assert.deepEqual(await fs.promises.readdir(path.join(dataDir, ".world-imports")), []);
+});
+
+test("cancelling during a compressed entry stops extraction and removes staged files", async t => {
+  const dataDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "mc-cancel-"));
+  t.after(() => fs.promises.rm(dataDir, { recursive: true, force: true }));
+  const zipPath = path.join(dataDir, "world.zip");
+  await fs.promises.writeFile(zipPath, buildTestZip([
+    { name: "level.dat", data: buildTestLevelDat() },
+    { name: "region/r.0.0.mca", data: Buffer.alloc(1024 * 1024), deflate: true },
+  ]));
+  const controller = new AbortController();
+  const writeStream = fs.createWriteStream;
+  t.mock.method(fs, "createWriteStream", (file, ...args) => {
+    const stream = writeStream(file, ...args);
+    if (file.endsWith(".mca")) stream.once("open", () => controller.abort());
+    return stream;
+  });
+  await assert.rejects(importWorldFromZip({ zipPath, dataDir, worldName: "castle", signal: controller.signal }),
+    { name: "AbortError" });
+  assert.equal(fs.existsSync(path.join(dataDir, "castle")), false);
+  assert.deepEqual(await fs.promises.readdir(path.join(dataDir, ".world-imports")), []);
+});
 
 test("a player refresh never turns a private draft into a broadcast", async () => {
   const html = renderDashboardHtml({ eulaAccepted: true }, "192.168.1.12:8080", { unlocked: true });

@@ -548,7 +548,7 @@ function selectWorldEntries(entries) {
   return { rootPrefix, entries: scoped };
 }
 
-async function extractEntryToFile(fh, zipPath, fileSize, entry, destPath, budget) {
+async function extractEntryToFile(fh, zipPath, fileSize, entry, destPath, budget, signal) {
   const lfh = Buffer.alloc(30);
   if (entry.localHeaderOffset + 30 > fileSize) {
     throw new WorldImportError(400, `ZIP entry "${entry.relPath}" has an out-of-bounds header.`);
@@ -609,11 +609,11 @@ async function extractEntryToFile(fh, zipPath, fileSize, entry, destPath, budget
   const writeStream = fs.createWriteStream(destPath, { flags: "w" });
 
   if (entry.method === 0) {
-    await pipeline(readStream, limiter, writeStream);
+    await pipeline(readStream, limiter, writeStream, { signal });
   } else {
     const inflate = zlib.createInflateRaw();
     try {
-      await pipeline(readStream, inflate, limiter, writeStream);
+      await pipeline(readStream, inflate, limiter, writeStream, { signal });
     } catch (err) {
       if (err.code === "Z_DATA_ERROR" || err.code === "Z_BUF_ERROR") {
         throw new WorldImportError(400, `ZIP entry "${entry.relPath}" is damaged or incomplete.`);
@@ -628,10 +628,12 @@ async function importWorldFromZip({
   zipPath,
   dataDir,
   worldName,
+  signal,
   activeLevel = "world",
   maxExtractedBytes = DEFAULT_MAX_EXTRACTED_BYTES,
   maxEntries = DEFAULT_MAX_ENTRIES,
 }) {
+  signal?.throwIfAborted();
   const safeName = validateWorldName(worldName);
 
   if (safeName === activeLevel) {
@@ -666,12 +668,14 @@ async function importWorldFromZip({
     fh = await fs.promises.open(zipPath, "r");
 
     const allEntries = await parseZipCentralDirectory(fh, stat.size, maxEntries);
+    signal?.throwIfAborted();
     const { entries } = selectWorldEntries(allEntries);
 
     const budget = { bytesWritten: 0, maxBytes: maxExtractedBytes };
     let filesExtracted = 0;
 
     for (const entry of entries) {
+      signal?.throwIfAborted();
       const targetPath = path.resolve(stageDir, entry.relPath);
       if (!targetPath.startsWith(stagePrefix)) {
         throw new WorldImportError(400, `ZIP entry escapes staging directory: ${entry.relPath}`);
@@ -680,7 +684,7 @@ async function importWorldFromZip({
       if (entry.isDirectory) {
         await fs.promises.mkdir(targetPath, { recursive: true });
       } else {
-        await extractEntryToFile(fh, zipPath, stat.size, entry, targetPath, budget);
+        await extractEntryToFile(fh, zipPath, stat.size, entry, targetPath, budget, signal);
         filesExtracted += 1;
       }
     }
@@ -689,6 +693,7 @@ async function importWorldFromZip({
     fh = null;
 
     // Verify level.dat is at the root of the staged world and inspect version metadata
+    signal?.throwIfAborted();
     const stagedLevelDat = path.join(stageDir, "level.dat");
     await fs.promises.stat(stagedLevelDat);
     const meta = await readWorldMetadata(stagedLevelDat);
@@ -702,6 +707,8 @@ async function importWorldFromZip({
       if (!err || err.code !== "ENOENT") throw err;
     }
 
+    // Once the atomic move starts, report its result even if cancellation arrives.
+    signal?.throwIfAborted();
     await fs.promises.rename(stageDir, destDir);
 
     return {

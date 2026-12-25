@@ -84,3 +84,5 @@
 - Fix false datapack warnings and clarify offline world download errors
 - Release v1.4.0
 - Hide dashboard proxy addresses from Minecraft invites and show playit.gg setup in the Public tab
+- Match the message of the day editor to the dashboard title and subtitle
+- Allow cancelling world imports during upload, extraction and verification

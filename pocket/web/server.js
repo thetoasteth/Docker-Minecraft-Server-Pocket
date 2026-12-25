@@ -332,13 +332,17 @@ function parseStartupLog(text) {
   return { ...state, lines };
 }
 
-// The message of the day doubles as the server's name, unless it was never changed from a default.
 const DEFAULT_MOTD = "A Minecraft Server powered by Pockets";
-const DEFAULT_MOTD_RE = /^\s*(?:A Minecraft Server(?: powered by Pockets)?)?\s*$/i;
 const MAX_MOTD_LINE_LENGTH = 120;
-function serverNameFromMotd(motd) {
-  const first = String(motd || "").split("\n").map((l) => l.trim()).find(Boolean) || "";
-  return DEFAULT_MOTD_RE.test(first) ? "" : first;
+
+// Shared with the inline dashboard script. Only a standalone stock message is a subtitle.
+function motdFields(motd) {
+  const lines = String(motd || "").split(/\r\n?|\n/).map(line => line.trim()).filter(Boolean);
+  const stock = lines.length === 1 && /^A Minecraft Server(?: powered by Pockets)?$/i.test(lines[0]);
+  return {
+    title: stock || !lines.length ? "Minecraft Java Server" : lines[0],
+    subtitle: stock ? lines[0] : lines.slice(1).join(" "),
+  };
 }
 
 function normalizeMotdInput(raw) {
@@ -885,12 +889,12 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
 
   const initialStatus = !config.eulaAccepted || noWorld ? "warn" : "starting";
   const initialStatusText = !config.eulaAccepted ? "Setup needed" : noWorld ? "Select a world" : "Checking...";
+  const header = motdFields(config.eulaAccepted ? config.motd : "");
   const initialMotd = !config.eulaAccepted
     ? "Accept the Minecraft EULA in Pockets to start the server."
     : noWorld
       ? `Server paused on Minecraft ${selectedVersion} — select a compatible world or create a new one below to start.`
-      : "Checking server status...";
-  const serverName = config.eulaAccepted ? serverNameFromMotd(config.motd) : "";
+      : header.subtitle;
   const configuredMotd = typeof config.configuredMotd === "string"
     ? config.configuredMotd
     : String(config.motd || "");
@@ -1112,6 +1116,8 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     }
     .hero-top .brand { flex: 1 1 320px; min-width: 0; }
     .brand-text { min-width: 0; }
+    .brand-text:has(.motd:empty) { display: flex; align-items: center; gap: 4px; }
+    .motd-row:has(.motd:empty) { margin-top: 0; }
     .hero-addrs {
       flex: 0 1 auto;
       min-width: 0;
@@ -2223,6 +2229,15 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       gap: 6px;
     }
     .progress-wrap.visible { display: flex; }
+    #upload-progress-wrap.visible ~ #world-import-form { display: none; }
+    .import-progress-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    #upload-progress-label { overflow-wrap: anywhere; }
+    #world-import-cancel { flex: none; }
     .progress-track {
       width: 100%;
       height: 8px;
@@ -2595,7 +2610,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           <img id="server-icon" src="/favicon.svg" alt="">
           <div class="brand-text">
             <div class="server-title">
-              <h1 id="server-name">${escapeHtml(serverName || "Minecraft Java Server")}</h1>
+              <h1 id="server-name">${escapeHtml(header.title)}</h1>
               <span id="server-status" class="${initialStatus}" role="status">
                 <span class="dot"></span>
                 <span id="status-text">${escapeHtml(initialStatusText)}</span>
@@ -2680,6 +2695,13 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               <button type="button" class="tool-tab" data-world-tab="import" aria-pressed="false" aria-controls="world-import-form">Import .zip</button>
             </div>
             <div id="world-notice" class="inline-notice" role="status"></div>
+            <div id="upload-progress-wrap" class="progress-wrap">
+              <div class="import-progress-head">
+                <div id="upload-progress-label" class="world-sub" role="status"></div>
+                <button id="world-import-cancel" type="button">Cancel import</button>
+              </div>
+              <div class="progress-track"><div id="upload-progress-fill" class="progress-fill"></div></div>
+            </div>
             <div id="world-saved" class="world-panel">
               ${versionPickerHtml}
               <div id="worlds-list" class="world-list">
@@ -2753,13 +2775,9 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
                 </p>
               </div>
 
-              <div id="upload-progress-wrap" class="progress-wrap">
-                <div id="upload-progress-label" class="world-sub">Uploading...</div>
-                <div class="progress-track"><div id="upload-progress-fill" class="progress-fill"></div></div>
-              </div>
-
               <div class="actions">
                 <button id="world-import-btn" class="primary" type="submit">Import world</button>
+                <button id="world-import-dismiss" type="button">Cancel</button>
               </div>
             </form>
           </div>
@@ -2868,14 +2886,14 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
     <form id="motd-form" class="upgrade-dialog-stack">
       <h3 id="motd-dialog-title">Message of the day</h3>
       <div class="field">
-        <label class="label" for="motd-line1">Title (line 1)</label>
-        <input id="motd-line1" type="text" maxlength="120" placeholder="e.g. Oakridge SMP" autocomplete="off">
+        <label class="label" for="motd-line1">Server title</label>
+        <input id="motd-line1" type="text" maxlength="120" placeholder="${motdFields("").title}" autocomplete="off">
       </div>
       <div class="field">
-        <label class="label" for="motd-line2">Subtitle (line 2 · optional)</label>
-        <input id="motd-line2" type="text" maxlength="120" placeholder="Optional second line" autocomplete="off">
+        <label class="label" for="motd-line2">Subtitle (optional)</label>
+        <input id="motd-line2" type="text" maxlength="120" placeholder="Add a welcome message" autocomplete="off">
       </div>
-      <p class="hint">Line 1 names this server on the dashboard and in Minecraft. Leave both blank to use the default.</p>
+      <p class="hint">Edits update the dashboard header and the message in Minecraft’s server list. Clear both fields to restore the default message.</p>
       <div id="motd-pending-note" class="inline-notice" role="status"></div>
       <div id="motd-warning" class="upgrade-warning" hidden></div>
       <p id="motd-restart-hint" class="hint"></p>
@@ -2962,7 +2980,8 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       var MAX_UPLOAD_BYTES = ${maxUploadBytes};
       var MAX_UPLOAD_LABEL = "${maxUploadLabel}";
 
-      var serverName = ${JSON.stringify(serverName).replace(/</g, "\\u003c")};
+      ${motdFields.toString()}
+      var defaultServerTitle = motdFields("").title;
       var serverNameEl = document.getElementById("server-name");
       var configuredMotd = ${JSON.stringify(configuredMotd).replace(/</g, "\\u003c")};
       var motdPendingRestart = ${motdPendingRestart ? "true" : "false"};
@@ -2989,17 +3008,15 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         motdEditBtn.disabled = Boolean(typeof pendingSwitch !== "undefined" && pendingSwitch);
       }
 
-      // The first line of the message of the day is the heading unless it's a default; returns the subtitle line.
       function applyServerName(motd) {
-        var lines = String(motd || "").split(String.fromCharCode(10)).map(function (l) { return l.trim(); }).filter(Boolean);
-        var isDefault = ${DEFAULT_MOTD_RE}.test(lines[0] || "");
-        serverName = isDefault ? "" : lines[0];
-        serverNameEl.textContent = serverName || "Minecraft Java Server";
-        return isDefault ? lines.join(" ") : lines.slice(1).join(" ");
+        var fields = motdFields(motd);
+        serverNameEl.textContent = fields.title;
+        return fields.subtitle;
       }
 
       function setPageTitle(text) {
-        document.title = text ? text + " · " + (serverName ? serverName.slice(0, 40) : "Minecraft") : "Minecraft Server — Pockets Edition";
+        var name = serverNameEl.textContent;
+        document.title = text ? text + " · " + (name === defaultServerTitle ? "Minecraft" : name.slice(0, 40)) : "Minecraft Server — Pockets Edition";
       }
 
       // Resolves true only when the person confirms; Escape and Cancel both count as no.
@@ -3595,17 +3612,19 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
       var fileInput = document.getElementById("world-file");
       var nameInput = document.getElementById("world-name");
       var importBtn = document.getElementById("world-import-btn");
+      var cancelImportBtn = document.getElementById("world-import-cancel");
+      var dismissImportBtn = document.getElementById("world-import-dismiss");
       var progressWrap = document.getElementById("upload-progress-wrap");
       var progressLabel = document.getElementById("upload-progress-label");
       var progressFill = document.getElementById("upload-progress-fill");
       var worldNotice = document.getElementById("world-notice");
 
       var nameAutoFilled = true;
-      var uploading = false;
+      var activeImport = null;
       var noticeTimers = new Map();
       // Messages about something still running, or a problem that hasn't gone away, must stay up.
       function noticeIsNeeded(el) {
-        return el === worldNotice && Boolean(pendingSwitch || preparingDownload || uploading || (worldData && !worldData.canImport));
+        return el === worldNotice && Boolean(pendingSwitch || preparingDownload || activeImport || (worldData && !worldData.canImport));
       }
       // Success messages clear themselves; longer ones stay longer. Errors, and anything with a button, stay until dealt with.
       function expireNotice(el, delay) {
@@ -5014,7 +5033,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               renderWorlds(data);
             }
             createBtn.disabled = !data.canImport || Boolean(pendingSwitch || (data.noWorld && data.activeLevel));
-            importBtn.disabled = uploading || !data.canImport;
+            importBtn.disabled = Boolean(activeImport) || !data.canImport;
             if (!data.canImport) {
               setInlineNotice(worldNotice, "err", "World data directory is not writable from the web container.");
             }
@@ -5090,6 +5109,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           });
         });
         dropZone.addEventListener("drop", function (e) {
+          if (activeImport) return;
           var files = e.dataTransfer && e.dataTransfer.files;
           if (!files || !files.length) return;
           try {
@@ -5125,6 +5145,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
           });
         });
         quickImportBtn.addEventListener("drop", function (e) {
+          if (activeImport) return;
           var files = e.dataTransfer && e.dataTransfer.files;
           if (!files || !files.length) return;
           showWorldPanel("import");
@@ -5142,10 +5163,57 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         });
       }
 
+      function setImportJob(job) {
+        activeImport = job;
+        progressWrap.classList.toggle("visible", Boolean(job));
+        progressFill.style.width = "0%";
+        importBtn.disabled = Boolean(job) || Boolean(worldData && !worldData.canImport);
+        quickImportBtn.disabled = Boolean(job);
+        cancelImportBtn.disabled = false;
+      }
+
+      function dismissImport(message) {
+        setImportJob(null);
+        importForm.reset();
+        nameAutoFilled = true;
+        if (!importForm.hidden) showWorldPanel("saved");
+        setInlineNotice(worldNotice, "ok", message);
+      }
+
+      dismissImportBtn.addEventListener("click", function () {
+        dismissImport("");
+      });
+      cancelImportBtn.addEventListener("click", async function () {
+        var job = activeImport;
+        if (!job || cancelImportBtn.disabled) return;
+        if (!job.xhr) {
+          dismissImport("Import cancelled.");
+          return;
+        }
+        if (!job.uploaded) {
+          job.xhr.abort();
+          return;
+        }
+        // Keep listening for the final outcome if the server is already publishing the world.
+        cancelImportBtn.disabled = true;
+        progressLabel.textContent = "Cancelling import…";
+        try {
+          var res = await fetch("/api/worlds/import/cancel?name=" + encodeURIComponent(job.name), {
+            method: "POST", headers: { "X-Import-Id": job.id }
+          });
+          if (job !== activeImport || res.ok) return;
+          handleLockedResponse(res.status);
+        } catch (_err) {
+          if (job !== activeImport) return;
+        }
+        progressLabel.textContent = "Could not confirm cancellation. Try again or wait for the import to finish.";
+        cancelImportBtn.disabled = false;
+      });
+
       if (importForm) {
         importForm.addEventListener("submit", async function (e) {
           e.preventDefault();
-          if (uploading) return;
+          if (activeImport) return;
           var file = fileInput && fileInput.files && fileInput.files[0];
           var worldName = nameInput ? nameInput.value.trim() : "";
 
@@ -5158,41 +5226,44 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
             return;
           }
 
-          uploading = true;
-          if (importBtn) importBtn.disabled = true;
+          var job = { name: worldName, uploaded: false, xhr: null };
+          setImportJob(job);
+          setInlineNotice(worldNotice, "", "");
+          progressLabel.textContent = "Checking " + file.name + "…";
           var problem = await checkWorldFile(file);
+          if (job !== activeImport) return;
           if (problem) {
-            uploading = false;
-            importBtn.disabled = false;
+            setImportJob(null);
             setInlineNotice(worldNotice, "err", problem);
             return;
           }
-          setInlineNotice(worldNotice, "", "");
-          if (progressWrap) progressWrap.classList.add("visible");
-          if (progressFill) progressFill.style.width = "0%";
-          if (progressLabel) progressLabel.textContent = "Uploading " + file.name + " (" + formatBytes(file.size) + ")...";
+          progressLabel.textContent = "Uploading " + file.name + " (" + formatBytes(file.size) + ")…";
 
           var xhr = new XMLHttpRequest();
+          job.xhr = xhr;
+          job.id = Array.from(crypto.getRandomValues(new Uint8Array(16)), function (b) {
+            return b.toString(16).padStart(2, "0");
+          }).join("");
           xhr.open("POST", "/api/worlds/import?name=" + encodeURIComponent(worldName), true);
           xhr.setRequestHeader("Content-Type", "application/zip");
+          xhr.setRequestHeader("X-Import-Id", job.id);
 
           xhr.upload.onprogress = function (ev) {
-            if (ev.lengthComputable && ev.total > 0) {
-              var pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
-              if (progressFill) progressFill.style.width = pct + "%";
-              if (progressLabel) {
-                progressLabel.textContent =
-                  pct >= 100
-                    ? "Upload complete. Extracting and verifying level.dat..."
-                    : "Uploading... " + pct + "% (" + formatBytes(ev.loaded) + " / " + formatBytes(ev.total) + ")";
-              }
+            if (job === activeImport && ev.lengthComputable && ev.total > 0) {
+              var pct = Math.floor((ev.loaded / ev.total) * 100);
+              progressFill.style.width = pct + "%";
+              progressLabel.textContent = "Uploading " + worldName + "… " + pct + "% (" + formatBytes(ev.loaded) + " / " + formatBytes(ev.total) + ")";
             }
+          };
+          xhr.upload.onload = function () {
+            if (job !== activeImport) return;
+            job.uploaded = true;
+            progressFill.style.width = "100%";
+            progressLabel.textContent = "Extracting and verifying " + worldName + "…";
           };
 
           xhr.onload = function () {
-            uploading = false;
-            if (importBtn) importBtn.disabled = false;
-            if (progressWrap) progressWrap.classList.remove("visible");
+            if (job !== activeImport) return;
 
             var body = null;
             try {
@@ -5201,9 +5272,13 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               body = null;
             }
 
+            if (body && body.cancelled) {
+              dismissImport("Import cancelled.");
+              return;
+            }
+            setImportJob(null);
             if (xhr.status >= 200 && xhr.status < 300 && body && body.ok) {
-              if (fileInput) fileInput.value = "";
-              if (nameInput) nameInput.value = "";
+              importForm.reset();
               nameAutoFilled = true;
               var iw = body.world || {};
               var details =
@@ -5222,10 +5297,12 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
             }
           };
 
+          xhr.onabort = function () {
+            if (job === activeImport) dismissImport("Import cancelled.");
+          };
           xhr.onerror = function () {
-            uploading = false;
-            if (importBtn) importBtn.disabled = false;
-            if (progressWrap) progressWrap.classList.remove("visible");
+            if (job !== activeImport) return;
+            setImportJob(null);
             setInlineNotice(worldNotice, "err", "Network error while uploading the world archive.");
           };
 
@@ -5584,12 +5661,9 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
 
       function openMotdEditor() {
         if (!motdDialog || pendingSwitch) return;
-        var parts = String(configuredMotd || "").replace(/\\r\\n?/g, String.fromCharCode(10)).split(String.fromCharCode(10)).map(function (l) { return l.trim(); }).filter(Boolean);
-        var line1 = parts[0] || "";
-        var line2 = parts.slice(1).join(" ");
-        var isDefaultOnly = ${DEFAULT_MOTD_RE}.test(line1) && !line2;
-        motdLine1.value = line1;
-        motdLine2.value = line2;
+        var fields = motdFields(configuredMotd);
+        motdLine1.value = fields.title;
+        motdLine2.value = fields.subtitle;
         setInlineNotice(motdError, "", "");
         setInlineNotice(motdPendingNote, motdPendingRestart ? "warn" : "", motdPendingRestart ? "Saved — waiting for the next restart." : "");
         if (lastOnline === true) {
@@ -5614,13 +5688,19 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
         }
         motdDialog.showModal();
         motdLine1.focus();
-        if (isDefaultOnly) motdLine1.select();
+        if (fields.title === defaultServerTitle) motdLine1.select();
       }
 
       async function submitMotd(restart) {
         if (!motdDialog) return;
-        var lines = [motdLine1.value.trim(), motdLine2.value.trim()].filter(Boolean);
-        var nextMotd = lines.join(String.fromCharCode(10));
+        var title = motdLine1.value.trim();
+        var subtitle = motdLine2.value.trim();
+        if (!title && subtitle) title = defaultServerTitle;
+        var original = motdFields(configuredMotd);
+        // Saving unchanged fields must not add the dashboard's fallback title to Minecraft.
+        var nextMotd = title === original.title && subtitle === original.subtitle
+          ? configuredMotd
+          : subtitle ? title + String.fromCharCode(10) + subtitle : title;
         motdSaveBtn.disabled = motdSaveLater.disabled = motdCancel.disabled = true;
         setInlineNotice(motdError, "", "");
         try {
@@ -5884,7 +5964,7 @@ function renderDashboardHtml(config, initialHost, auth = {}) {
               setDown(false);
               var secondLine = applyServerName(mc.motd);
               setPageTitle(pendingSwitch ? "Restarting" : mc.playersOnline + " online");
-              if (!pendingSwitch) motdEl.textContent = secondLine || (serverName ? "Minecraft Java Server" : "Online and ready to join.");
+              if (!pendingSwitch) motdEl.textContent = secondLine;
               else if (pendingSwitch.motd !== undefined) motdEl.textContent = "Restarting to update the message of the day…";
               if (playersStat) playersStat.textContent = String(mc.playersOnline) + " / " + String(mc.playersMax);
               if (versionStat && mc.version) versionStat.textContent = mc.version;
@@ -6014,7 +6094,7 @@ function createApp(options = {}) {
     playitAddress: classifyHost(playitAddress) === "device" ? "" : playitAddress,
   };
 
-  const activeImports = new Set();
+  const activeImports = new Map();
   const rconHost = options.rconHost || mcHost;
   const rconPort = Number(options.rconPort ?? process.env.MC_RCON_PORT ?? 25575);
   const rconPassword = String(options.rconPassword ?? process.env.RCON_PASSWORD ?? "");
@@ -7858,7 +7938,7 @@ function createApp(options = {}) {
       return;
     }
 
-    if (pathname === "/api/worlds/import") {
+    if (pathname === "/api/worlds/import" || pathname === "/api/worlds/import/cancel") {
       if (method !== "POST") {
         sendCompressed(req, res, 405, "application/json; charset=utf-8", JSON.stringify({ error: "Method Not Allowed" }));
         return;
@@ -7875,6 +7955,26 @@ function createApp(options = {}) {
       }
       if (!requireUnlocked()) return;
 
+      // Scope cancellation to one upload, even if a later retry uses the same world name.
+      const importId = req.headers["x-import-id"];
+      if (importId !== undefined && !/^[a-f0-9]{32}$/.test(importId)) {
+        req.resume();
+        sendJson(400, { error: "Invalid import ID." });
+        return;
+      }
+      if (pathname === "/api/worlds/import/cancel") {
+        req.resume();
+        const job = activeImports.get(url.searchParams.get("name"));
+        if (!importId || job?.id !== importId) {
+          sendJson(409, { error: "No matching import is in progress." });
+          return;
+        }
+        job.controller.abort();
+        // The original request reports whether cancellation beat the final rename.
+        sendJson(202, { ok: true });
+        return;
+      }
+
       let safeName;
       const { active: activeLevel } = await getProtectedLevels();
       try {
@@ -7884,9 +7984,6 @@ function createApp(options = {}) {
             409,
             `Cannot overwrite the currently active world "${activeLevel}". Choose a new name (for example "${activeLevel}-imported").`
           );
-        }
-        if (activeImports.has(safeName)) {
-          throw new WorldImportError(409, `An import for "${safeName}" is already in progress.`);
         }
         try {
           await fs.promises.lstat(path.join(dataDir, safeName));
@@ -7911,7 +8008,15 @@ function createApp(options = {}) {
         return;
       }
 
-      activeImports.add(safeName);
+      if (activeImports.has(safeName)) {
+        req.resume();
+        sendJson(409, { error: `An import for "${safeName}" is already in progress.` });
+        return;
+      }
+      if (res.destroyed) return;
+      const controller = new AbortController();
+      activeImports.set(safeName, { id: importId, controller });
+      res.once("close", () => controller.abort());
       let tempZipPath = null;
       try {
         const { zipPath } = await streamRequestToTempZip(req, dataDir, maxUploadBytes);
@@ -7921,6 +8026,7 @@ function createApp(options = {}) {
           dataDir,
           worldName: safeName,
           activeLevel,
+          signal: controller.signal,
           maxExtractedBytes,
           maxEntries,
         });
@@ -7940,6 +8046,11 @@ function createApp(options = {}) {
           })
         );
       } catch (err) {
+        if (res.destroyed) return;
+        if (controller.signal.aborted && err.name === "AbortError") {
+          sendJson(409, { cancelled: true });
+          return;
+        }
         const status = err instanceof WorldImportError ? err.statusCode : 500;
         const message =
           err instanceof WorldImportError
